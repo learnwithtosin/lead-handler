@@ -20,7 +20,7 @@ Small businesses and startups whose leads go quiet after asking a price.
    - Email addresses become `[EMAIL n]`.
    - Speaker names on `dd/mm/yyyy, hh:mm - Name: message` lines become `Business` (if they match the profile's `Business name`) or `Client 1`, `Client 2`... in order of first appearance. The same names inside message text are replaced too.
    - The placeholder-to-original mapping is kept in memory only, never written to disk.
-3. **Classify** (`src/classify.ts`): fill `prompts/classify-v2.md` and send it to Gemini. Placeholders: `{business_name}`, `{offer}`, `{price_range}`, `{tone}` (from the profile's `Business name`, `Offer`, `Price range`, `Tone` lines), `{profile}` (whole profile) and `{conversation}` (scrubbed chat). If the profile is missing one of those lines, stop with a message naming it.
+3. **Classify** (`src/classify.ts`): fill `prompts/classify-v3.md` and send it to Gemini. Placeholders: `{business_name}`, `{offer}`, `{price_range}`, `{tone}` (from the profile's `Business name`, `Offer`, `Price range`, `Tone` lines), `{profile}` (whole profile), `{timing}` (today's date, how many days ago the lead and the business last wrote, and whether the business's last message is unanswered; `--today=YYYY-MM-DD` overrides today) and `{conversation}` (scrubbed chat). If the profile is missing one of those lines, stop with a message naming it.
 4. **Validate** the reply as JSON. All five fields are required:
    - `bucket`: one of `hot`, `warm`, `lukewarm`, `cold`, `not_interested`
    - `reason`: non-empty string
@@ -30,14 +30,15 @@ Small businesses and startups whose leads go quiet after asking a price.
    If it's invalid, retry once, telling the model what was wrong. If it's still invalid, print a friendly error.
 5. **Guard** (`src/guard.ts`) the draft in code. Flags:
    - ₦ amounts, percentages and dates (dd/mm, "14 December", "Dec 14th") not in the profile or the conversation. WhatsApp timestamps don't count as sources.
-   - Completed-action claims: "I've sent", "I have sent", "already sent", "is free", "is available".
+   - Completed-action claims: "I've sent", "I have sent", "already sent", "is free", "removed", "taken you off", "unsubscribed you", and "is available" when it's about a date or time.
    - Banned phrases (`BANNED` in guard.ts), over 60 words, em dashes, more than one emoji.
    If anything is flagged, retry once listing the exact fixes. If still flagged, print "CHECK THESE:" above the draft.
 6. **Print** the JSON (still scrubbed) and the draft reply with clients' first names put back locally ("Hi Zed and Yemi"), labelled as needing approval.
 
 ## Eval
 
-`npm run eval [-- <prompt.md> [<profile.md>]]` runs every `samples/*.txt`, compares the bucket with the sample's `EXPECTED: <bucket>` first line, and prints a table (file, expected, got, ✅/❌, guard flags), the score (e.g. "9/10"), then each sample's reason, flags and draft. It waits 2 seconds between model calls.
+`npm run eval [-- <prompt.md> [<profile.md>]]` runs every `samples/*.txt`, compares the bucket with the sample's `EXPECTED: <bucket>` first line, and prints a table (file, expected, got, ✅/❌, guard flags), the score (e.g. "9/10"), then each sample's reason, flags and draft. It waits 2 seconds between model calls and uses a fixed today (2026-11-28, or `--today=`).
+Extra columns, for review rather than scoring: **facts** (sentences in the draft stating a rule or limit, e.g. "no limit", "is included", "we allow") and **register** (for leads who wrote in Pidgin, whether the draft has Pidgin words).
 
 If `.env` or `GEMINI_API_KEY` is missing, print: "Copy .env.example to .env and add your Gemini key."
 

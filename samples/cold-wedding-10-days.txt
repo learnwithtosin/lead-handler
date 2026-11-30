@@ -1,0 +1,3 @@
+EXPECTED: cold
+18/11/2026, 07:00 - FICTIONAL SAMPLE (made-up conversation for testing, not a real person)
+18/11/2026, 07:42 - Emeka Invented: how much for wedding?

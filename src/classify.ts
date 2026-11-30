@@ -1,10 +1,11 @@
-// CLI: npm run classify -- <conversation.txt> <profile.md>
+// CLI: npm run classify -- <conversation.txt> <profile.md> [--today=YYYY-MM-DD]
 // Scrubs the conversation, asks Gemini to classify it, checks the JSON and the draft, prints the result.
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { checkDraft } from "./guard.js";
 import { friendlyError, generate } from "./llm.js";
 import { scrub, unscrub, type ScrubResult } from "./scrub.js";
+import { describeTiming, localToday, takeTodayFlag, timing } from "./timing.js";
 
 export const BUCKETS = ["hot", "warm", "lukewarm", "cold", "not_interested"] as const;
 export const OBJECTIONS = ["price", "timing", "trust", "none"] as const;
@@ -20,7 +21,7 @@ export interface Classification {
 /** Profile lines the prompt needs, e.g. "- **Price range:** ₦60,000 to ₦450,000" -> {price_range}. */
 const PROFILE_FIELDS = { business_name: "Business name", offer: "Offer", price_range: "Price range", tone: "Tone" } as const;
 
-export const DEFAULT_PROMPT = "prompts/classify-v2.md";
+export const DEFAULT_PROMPT = "prompts/classify-v3.md";
 
 /** The model's reply wasn't valid JSON in the expected shape. */
 export class InvalidOutputError extends Error {}
@@ -64,11 +65,12 @@ export function profileField(profile: string, label: string): string | undefined
 }
 
 /**
- * Fills {placeholders} in the prompt: {profile}, {conversation}, and the profile fields in PROFILE_FIELDS.
- * HTML comments (notes for humans) are removed. Throws if the profile is missing a field the prompt uses.
+ * Fills {placeholders} in the prompt: {profile}, {conversation}, the profile fields in PROFILE_FIELDS,
+ * and any `extra` values (e.g. {timing}). HTML comments (notes for humans) are removed.
+ * Throws if the profile is missing a field the prompt uses.
  */
-export function buildPrompt(template: string, profile: string, conversation: string): string {
-  const values: Record<string, string> = { profile: profile.trim(), conversation: conversation.trim() };
+export function buildPrompt(template: string, profile: string, conversation: string, extra: Record<string, string> = {}): string {
+  const values: Record<string, string> = { ...extra, profile: profile.trim(), conversation: conversation.trim() };
   const missing: string[] = [];
   for (const [key, label] of Object.entries(PROFILE_FIELDS)) {
     const value = profileField(profile, label);
@@ -96,8 +98,11 @@ export interface Prepared {
   warnings: string[];
 }
 
-/** Everything that happens locally before the AI call. Throws if the profile is missing a field. */
-export function prepare(rawConversation: string, profile: string, template: string): Prepared {
+/**
+ * Everything that happens locally before the AI call. Throws if the profile is missing a field.
+ * today: day number (see timing.ts) used for "last message was X days ago".
+ */
+export function prepare(rawConversation: string, profile: string, template: string, today = localToday()): Prepared {
   const { expected, conversation } = splitExpected(rawConversation);
   const businessName = profileField(profile, PROFILE_FIELDS.business_name);
   const scrubbed = scrub(conversation, { businessNames: businessName ? [businessName] : [] });
@@ -105,7 +110,8 @@ export function prepare(rawConversation: string, profile: string, template: stri
   const warnings = scrubbed.businessFound || !scrubbed.mapping.has("Client 2")
     ? []
     : [`No speaker matched the profile's business name (${businessName ?? "missing"}), so every speaker is labelled as a client.`];
-  return { expected, scrubbed, prompt: buildPrompt(template, profile, scrubbed.text), warnings };
+  const timingText = describeTiming(timing(scrubbed.text, today));
+  return { expected, scrubbed, prompt: buildPrompt(template, profile, scrubbed.text, { timing: timingText }), warnings };
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -173,10 +179,10 @@ function readInput(path: string, what: string): string {
 }
 
 /** Reads the three input files and prepares the prompt. Prints the reason and returns undefined on failure. */
-export function load(conversationPath: string, profilePath: string, promptPath = DEFAULT_PROMPT) {
+export function load(conversationPath: string, profilePath: string, promptPath = DEFAULT_PROMPT, today = localToday()) {
   try {
     const profile = readInput(profilePath, "profile");
-    const prepared = prepare(readInput(conversationPath, "conversation"), profile, readInput(promptPath, "prompt"));
+    const prepared = prepare(readInput(conversationPath, "conversation"), profile, readInput(promptPath, "prompt"), today);
     return { profile, prepared };
   } catch (err) {
     console.error((err as Error).message);
@@ -191,13 +197,21 @@ export const classifyError = (err: unknown) =>
     : friendlyError(err, "classifying the conversation");
 
 async function main(): Promise<void> {
-  const [conversationPath, profilePath] = process.argv.slice(2);
-  if (!conversationPath || !profilePath) {
-    console.error("Usage: npm run classify -- <conversation.txt> <profile.md>");
+  let parsed: ReturnType<typeof takeTodayFlag>;
+  try {
+    parsed = takeTodayFlag(process.argv.slice(2));
+  } catch (err) {
+    console.error((err as Error).message);
     process.exitCode = 1;
     return;
   }
-  const loaded = load(conversationPath, profilePath);
+  const [conversationPath, profilePath] = parsed.args;
+  if (!conversationPath || !profilePath) {
+    console.error("Usage: npm run classify -- <conversation.txt> <profile.md> [--today=YYYY-MM-DD]");
+    process.exitCode = 1;
+    return;
+  }
+  const loaded = load(conversationPath, profilePath, DEFAULT_PROMPT, parsed.today);
   if (!loaded) {
     process.exitCode = 1;
     return;

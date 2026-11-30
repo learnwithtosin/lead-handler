@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkDraft, wordCount } from "./guard.js";
+import { checkDraft, pidginIn, ruleSentences, wordCount } from "./guard.js";
 
 const profile = `- **Price range:** ₦60,000 to ₦450,000
 - **Payment terms:** Deposit: 50% to book; balance on the day.
@@ -92,4 +92,26 @@ test('"is available" is only flagged when it is about a date or time', () => {
   for (const draft of ["Outdoor shoots are available.", "The Half-Day package is available for birthdays."]) {
     assert.deepEqual(check(draft), [], draft);
   }
+});
+
+test("removal claims are flagged once each", () => {
+  for (const phrase of ["removed", "I've removed", "I have removed", "taken you off", "unsubscribed you"]) {
+    const flags = check(`Sure, ${phrase} the list.`);
+    assert.equal(flags.length, 1, phrase);
+    assert.match(flags[0], /don't claim/);
+  }
+  assert.deepEqual(check("Thanks Client 1. I won't message you again."), []);
+});
+
+test("ruleSentences lists sentences stating a rule or limit", () => {
+  assert.deepEqual(ruleSentences("Hi Bisi! There's no limit on people. Morning light is best.\nEditing is included. See you!"), [
+    "There's no limit on people.",
+    "Editing is included.",
+  ]);
+  assert.deepEqual(ruleSentences("Let me confirm that for you."), []);
+});
+
+test("pidginIn finds whole Pidgin words only", () => {
+  assert.deepEqual(pidginIn("Abeg, no wahala! I wan book"), ["abeg", "wan", "no wahala"]);
+  assert.deepEqual(pidginIn("Wanted nachos, nothing else. Sharpen it"), []);
 });

@@ -15,7 +15,17 @@ export const BANNED = [
 ];
 
 /** Phrases that claim something was already done or confirmed. Matched case-insensitively. */
-export const DONE_CLAIMS = ["I've sent", "I have sent", "already sent", "is free"];
+export const DONE_CLAIMS = [
+  "I've sent",
+  "I have sent",
+  "already sent",
+  "is free",
+  "removed",
+  "I've removed",
+  "I have removed",
+  "taken you off",
+  "unsubscribed you",
+];
 
 /**
  * "is available" only counts when it's about a date or time ("is available on", "date is available",
@@ -78,9 +88,11 @@ export function wordCount(text: string): number {
   return text.replace(/\bClient \d+\b/g, "Name").split(/\s+/).filter(Boolean).length;
 }
 
+/** Phrases found in the text. A phrase inside a longer match ("removed" in "I have removed") is reported once. */
 export function phrasesIn(text: string, phrases: string[]): string[] {
   const lower = normalize(text);
-  return phrases.filter((p) => lower.includes(normalize(p)));
+  const found = phrases.filter((p) => lower.includes(normalize(p)));
+  return found.filter((p) => !found.some((q) => q !== p && normalize(q).includes(normalize(p))));
 }
 
 export interface GuardSources {
@@ -122,4 +134,41 @@ export function checkDraft(draft: string, sources: GuardSources): string[] {
   if (emojis.length > MAX_EMOJIS) flags.push(`use at most ${MAX_EMOJIS} emoji (found ${emojis.length}: ${emojis.join(" ")})`);
 
   return flags;
+}
+
+// --- Review helpers for eval (shown for a human to check, never an automatic fail) ---
+
+/** Words that usually mean a sentence states a rule, limit or inclusion about the service. */
+export const RULE_WORDS = [
+  "no limit",
+  "unlimited",
+  "is included",
+  "are included",
+  "includes",
+  "we allow",
+  "allowed",
+  "up to",
+  "maximum",
+  "minimum",
+  "at least",
+  "we don't",
+  "we do not",
+  "policy",
+  "refund",
+];
+
+/** Sentences in the draft that state a rule or limit, for a human to compare with the profile. */
+export function ruleSentences(draft: string): string[] {
+  return draft
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s && phrasesIn(s, RULE_WORDS).length);
+}
+
+/** Common Nigerian Pidgin words and phrases. Matched as whole words, case-insensitively. */
+export const PIDGIN = ["abeg", "wan", "dey", "na", "sharp", "no wahala", "oya", "una", "wetin", "sabi", "jare", "abi", "shey", "sha", "make we"];
+
+export function pidginIn(text: string): string[] {
+  const lower = normalize(text);
+  return PIDGIN.filter((w) => new RegExp(`(?<![\\p{L}'])${w.replace(/ /g, "\\s+")}(?![\\p{L}'])`, "u").test(lower));
 }

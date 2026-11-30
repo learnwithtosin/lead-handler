@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
+import { parseToday } from "./timing.js";
 import { buildPrompt, InvalidOutputError, parseClassification, prepare, profileField, splitExpected } from "./classify.js";
 import { friendlyError, MissingKeyError } from "./llm.js";
 
@@ -70,14 +71,24 @@ test("splitExpected reads the label and removes it", () => {
 
 test("every sample has a valid EXPECTED line that never reaches the prompt", () => {
   const profile = readFileSync("profiles/example-photographer.md", "utf8");
-  for (const version of ["v1", "v2"]) {
+  for (const version of ["v1", "v2", "v3"]) {
     const template = readFileSync(`prompts/classify-${version}.md`, "utf8");
     for (const file of readdirSync("samples").filter((f) => f.endsWith(".txt"))) {
       const prepared = prepare(readFileSync(`samples/${file}`, "utf8"), profile, template);
       assert.ok(["hot", "warm", "lukewarm", "cold", "not_interested"].includes(prepared.expected ?? ""), file);
       assert.ok(!/EXPECTED/i.test(prepared.prompt), `${file} leaked EXPECTED into the ${version} prompt`);
       assert.deepEqual(prepared.warnings, [], file);
-      assert.ok(!/\{(business_name|offer|price_range|tone|profile|conversation)\}/.test(prepared.prompt), file);
+      assert.ok(!/\{(business_name|offer|price_range|tone|profile|conversation|timing)\}/.test(prepared.prompt), file);
     }
   }
+});
+
+test("v3 prompt gets the timing block, dated against eval's fixed today", () => {
+  const profile = readFileSync("profiles/example-photographer.md", "utf8");
+  const template = readFileSync("prompts/classify-v3.md", "utf8");
+  const today = parseToday("2026-11-28");
+  const cold = prepare(readFileSync("samples/cold-wedding-10-days.txt", "utf8"), profile, template, today).prompt;
+  assert.match(cold, /Today's date: 2026-11-28\nLead's last message was 10 days ago\.\nThe business hasn't replied yet\./);
+  const pidgin = prepare(readFileSync("samples/hot-pidgin.txt", "utf8"), profile, template, today).prompt;
+  assert.match(pidgin, /Lead's last message was 1 day ago\./);
 });

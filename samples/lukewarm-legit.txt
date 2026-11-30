@@ -1,0 +1,5 @@
+EXPECTED: lukewarm
+26/11/2026, 15:00 - FICTIONAL SAMPLE (made-up conversation for testing, not a real person)
+26/11/2026, 15:03 - Halima Fictional: Hi, how much for a half-day event? It's my sister's naming ceremony.
+26/11/2026, 15:10 - Example Studio: Hi Halima! Half-Day Event is ₦180,000: 4 hours, 150 edited photos and an online gallery.
+26/11/2026, 15:31 - Halima Fictional: Ok. But are you legit? I've been scammed before.

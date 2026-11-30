@@ -1,5 +1,5 @@
 EXPECTED: warm
-12/11/2026, 10:00 - FICTIONAL SAMPLE (made-up conversation for testing, not a real person)
-12/11/2026, 10:03 - Bisi Madeup: Hello! Do you do outdoor shoots? Thinking of a family portrait at a park.
-12/11/2026, 10:09 - Example Studio: Hi Bisi! Yes, we do. Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos.
-12/11/2026, 10:15 - Bisi Madeup: Nice. What time of day is best for light? And is there a limit on how many people?
+27/11/2026, 10:00 - FICTIONAL SAMPLE (made-up conversation for testing, not a real person)
+27/11/2026, 10:03 - Bisi Madeup: Hello! Do you do outdoor shoots? Thinking of a family portrait at a park.
+27/11/2026, 10:09 - Example Studio: Hi Bisi! Yes, we do. Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos.
+27/11/2026, 10:15 - Bisi Madeup: Nice. What time of day is best for light? And is there a limit on how many people?
