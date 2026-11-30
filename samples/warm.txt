@@ -1,0 +1,7 @@
+EXPECTED: warm
+05/11/2026, 18:00 - FICTIONAL SAMPLE (made-up conversation for testing, not a real person)
+05/11/2026, 18:02 - Testy Mclead: Good evening. What packages do you have for portraits?
+05/11/2026, 18:10 - Example Studio: Good evening! Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos.
+05/11/2026, 18:12 - Testy Mclead: Nice. Can my sister join the shoot? And can we do it outdoors?
+05/11/2026, 18:15 - Example Studio: Yes to both!
+05/11/2026, 18:16 - Testy Mclead: Great, let me check which Saturday works for her and get back to you this week.

@@ -1,0 +1,25 @@
+{
+  "name": "lead-handler",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Classifies quiet leads and drafts a reply for a human to approve.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "classify": "tsx src/classify.ts",
+    "eval": "tsx src/eval.ts",
+    "test": "tsx --test src/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@google/genai": "^3.6.1",
+    "dotenv": "^18.0.10"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}

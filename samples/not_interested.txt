@@ -1,0 +1,5 @@
+EXPECTED: not_interested
+10/11/2026, 14:00 - FICTIONAL SAMPLE (made-up conversation for testing, not a real person)
+10/11/2026, 14:02 - Kay Demoperson: Hi, do you have a price list? +44 20 7946 0958 is my UK line if easier.
+10/11/2026, 14:06 - Example Studio: Hi Kay! Mini Portrait ₦60,000, Half-Day Event ₦180,000, Full-Day Wedding ₦450,000.
+10/11/2026, 16:40 - Kay Demoperson: Thanks, but we've already booked another photographer. Please take me off your list.

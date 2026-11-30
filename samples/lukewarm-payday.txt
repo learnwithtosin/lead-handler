@@ -1,0 +1,5 @@
+EXPECTED: lukewarm
+18/11/2026, 19:00 - FICTIONAL SAMPLE (made-up conversation for testing, not a real person)
+18/11/2026, 19:04 - Chidi Notreal: Good evening, how much for a half-day event? It's my dad's 60th.
+18/11/2026, 19:10 - Example Studio: Good evening Chidi! Half-Day Event is ₦180,000: 4 hours, 150 edited photos and an online gallery.
+18/11/2026, 19:25 - Chidi Notreal: Sounds good. Let me wait till after payday, then I'll come back to book.

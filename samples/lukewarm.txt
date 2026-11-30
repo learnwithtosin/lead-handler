@@ -1,0 +1,7 @@
+EXPECTED: lukewarm
+08/11/2026, 12:00 - FICTIONAL SAMPLE (made-up group chat for testing, not real people)
+08/11/2026, 12:01 - Zed Sampleson: Hello, how much is your wedding package?
+08/11/2026, 12:05 - Example Studio: Hi Zed, congratulations! Full-Day Wedding is ₦450,000: 10 hours, 2 photographers, 400 photos and a photo book.
+08/11/2026, 12:30 - Yemi Sampleson: Hmm ok. That's more than we planned.
+08/11/2026, 12:31 - Zed Sampleson: We'll think about it and let you know
+15/11/2026, 10:00 - Example Studio: Hi Zed and Yemi, just checking in. Any questions I can help with?

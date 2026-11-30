@@ -1,0 +1,4 @@
+EXPECTED: cold
+03/11/2026, 16:00 - FICTIONAL SAMPLE (made-up conversation for testing, not a real person)
+03/11/2026, 16:01 - Femi Fakename: Hi, how much for wedding photography?
+03/11/2026, 16:05 - Example Studio: Hi Femi! Full-Day Wedding is ₦450,000: 10 hours, 2 photographers, 400 edited photos and a photo book. When is the wedding?

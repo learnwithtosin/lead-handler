@@ -1,0 +1,5 @@
+EXPECTED: lukewarm
+20/11/2026, 13:00 - FICTIONAL SAMPLE (made-up conversation for testing, not a real person)
+20/11/2026, 13:02 - Ngozi Testcase: Hi, I'm planning my engagement shoot. How much is it?
+20/11/2026, 13:07 - Example Studio: Hi Ngozi, congratulations! Mini Portrait is ₦60,000 for 1 hour and 15 edited photos.
+20/11/2026, 13:20 - Ngozi Testcase: Ok. Can I see more of your work first? I've never booked a photographer before.

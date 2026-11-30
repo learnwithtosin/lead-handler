@@ -1,0 +1,5 @@
+EXPECTED: cold
+01/10/2026, 08:00 - FICTIONAL SAMPLE (made-up conversation for testing, not a real person)
+01/10/2026, 08:40 - Quinn Placeholder: price?
+01/10/2026, 08:45 - Example Studio: Hi! It depends on the event. Mini Portrait is ₦60,000, Half-Day Event is ₦180,000. What are you planning?
+01/10/2026, 21:10 - Quinn Placeholder: ok
