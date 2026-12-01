@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkDraft, pidginIn, ruleSentences, wordCount } from "./guard.js";
+import { checkDraft, pidginIn, unbackedPolicies, wordCount } from "./guard.js";
 
 const profile = `- **Price range:** ₦60,000 to ₦450,000
 - **Payment terms:** Deposit: 50% to book; balance on the day.
@@ -44,7 +44,7 @@ test("invented dates are flagged; WhatsApp timestamps don't count as sources", (
 });
 
 test("durations and decimals aren't dates", () => {
-  assert.deepEqual(check("It takes 1.5 hours, 2-3 people max."), []);
+  assert.deepEqual(check("It takes 1.5 hours, bring 2-3 outfits."), []);
 });
 
 // --- Completed-action claims ---
@@ -103,12 +103,33 @@ test("removal claims are flagged once each", () => {
   assert.deepEqual(check("Thanks Client 1. I won't message you again."), []);
 });
 
-test("ruleSentences lists sentences stating a rule or limit", () => {
-  assert.deepEqual(ruleSentences("Hi Bisi! There's no limit on people. Morning light is best.\nEditing is included. See you!"), [
-    "There's no limit on people.",
-    "Editing is included.",
-  ]);
-  assert.deepEqual(ruleSentences("Let me confirm that for you."), []);
+const policyProfile = `- **Group size:** Mini Portrait: up to 4 people; extra person ₦10,000.
+1. **Mini Portrait:** 1 hour, 1 location, 15 edited photos. ₦60,000
+2. **Half-Day Event:** 4 hours, 150 edited photos, online gallery. ₦180,000`;
+const policies = (draft: string) => unbackedPolicies(draft, policyProfile);
+
+test("policies backed by the profile pass", () => {
+  assert.deepEqual(policies("Mini Portrait is up to 4 people. Each extra person is ₦10,000."), []);
+  assert.deepEqual(policies("Two extra people? Half-Day includes 150 edited photos and an online gallery."), []);
+  assert.deepEqual(policies("15 edited photos are included. Morning light is best, wear plain colours."), []);
+  assert.deepEqual(policies("It's only ₦60,000 for 1 hour."), []); // price "only" isn't a policy
+});
+
+test("policies not in the profile are flagged", () => {
+  assert.deepEqual(policies("Up to 10 people is fine."), ["Up to 10 people"]);
+  assert.deepEqual(policies("There's no limit on people."), ["no limit"]);
+  assert.deepEqual(policies("Maximum of 6 people."), ["Maximum of 6 people"]);
+  assert.deepEqual(policies("We allow pets. We only shoot indoors."), ["We allow", "We only"]);
+  assert.deepEqual(policies("Deposits are refundable."), ["refundable"]);
+  assert.deepEqual(policies("Mini Portrait includes makeup and 15 edited photos."), ["includes makeup"]);
+  assert.deepEqual(policies("Light retouching is included."), ["Light retouching is included"]);
+  assert.deepEqual(policies("Extra hours are ₦20,000."), ["Extra hours"]);
+});
+
+test("an unbacked policy becomes a guard flag", () => {
+  const flags = checkDraft("Hi Client 1, there's no limit on people.", { profile: policyProfile, conversation: "" });
+  assert.equal(flags.length, 1);
+  assert.match(flags[0], /check "no limit": business policies/);
 });
 
 test("pidginIn finds whole Pidgin words only", () => {

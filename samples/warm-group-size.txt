@@ -1,0 +1,5 @@
+EXPECTED: warm
+27/11/2026, 16:00 - FICTIONAL SAMPLE (made-up conversation for testing, not a real person)
+27/11/2026, 16:02 - Kemi Imaginary: Hi! How much is the mini portrait?
+27/11/2026, 16:08 - Example Studio: Hi Kemi! Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos.
+27/11/2026, 16:15 - Kemi Imaginary: Ok. We're 5 (me, my husband and 3 kids). Can everyone be in it?

@@ -43,10 +43,10 @@ The speaker whose name matches `Business name` in the profile is labelled `Busin
 
 - `src/scrub.ts`: removes personal details. The name mapping lives in memory only and is never written to disk.
 - `src/classify.ts`: the CLI. Scrubs, calls Gemini, checks the JSON and the draft.
-- `src/guard.ts`: checks the draft in code: invented ₦ amounts, percentages and dates, "already sent"/"is free" claims, AI-sounding phrases, 60-word limit, em dashes, emoji count. One retry with the exact fixes, then a "CHECK THESE:" list above the draft.
+- `src/guard.ts`: checks the draft in code: invented ₦ amounts, percentages and dates, "already sent"/"is free" claims, AI-sounding phrases, business policies not in the profile (group size, extras, limits, what's included, refunds), 60-word limit, em dashes, emoji count. One retry with the exact fixes, then a "CHECK THESE:" list above the draft.
 - `src/timing.ts`: how many days ago the lead and the business last wrote, from the chat timestamps (dd/mm/yyyy).
 - `src/eval.ts`: `npm run eval`. Uses a fixed today (2026-11-28) so scores don't change day to day; samples are dated against it.
 - `src/llm.ts`: the only file that talks to Gemini (retries and fallback model, copied from PostPilot).
-- `prompts/classify-v3.md`: the classification prompt (default). `v1` and `v2` are kept for comparison.
+- `prompts/classify-v4.md`: the classification prompt (default). `v1` to `v3` are kept for comparison.
 - `profiles/`: one business profile per file. Keep the `Business name`, `Offer`, `Price range` and `Tone` lines; the prompt uses them.
 - `samples/`: made-up conversations for testing. The first line, `EXPECTED: <bucket>`, is used by eval and removed before scrubbing, so it never reaches the model.

@@ -6,6 +6,7 @@
 - **Tone:** warm, short and friendly; first names; no pressure or fake urgency; at most one emoji
 - **Payment terms:** Deposit: 50% to book; balance on the day.
 - **Portfolio:** example.com/portfolio
+- **Group size:** Mini Portrait: up to 4 people; extra person ₦10,000.
 
 ## Packages that exist
 

@@ -5,7 +5,7 @@
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { BUCKETS, classify, classifyError, DEFAULT_PROMPT, load, readyDraft } from "./classify.js";
-import { pidginIn, ruleSentences } from "./guard.js";
+import { pidginIn } from "./guard.js";
 import { MissingKeyError } from "./llm.js";
 import { isoDate, parseToday, takeTodayFlag } from "./timing.js";
 
@@ -21,8 +21,6 @@ interface Row {
   got: string;
   ok: boolean;
   flags: string[];
-  /** Sentences stating a rule or limit, for review by eye (not a fail). */
-  facts: string[];
   /** For leads who wrote in Pidgin: did the draft reply in Pidgin? "-" for other leads. */
   register: string;
   reason?: string;
@@ -35,11 +33,11 @@ function printTable(rows: Row[]): void {
   const header = { file: "file", expected: "expected", got: "got" };
   const w = (key: keyof typeof header) => Math.max(header[key].length, ...rows.map((r) => r[key].length));
   const count = (list: string[]) => (list.length ? String(list.length) : "-");
-  const line = (file: string, expected: string, got: string, mark: string, flags: string, facts: string, register: string) =>
-    `${file.padEnd(w("file"))}  ${expected.padEnd(w("expected"))}  ${got.padEnd(w("got"))}  ${mark}  ${flags.padEnd(11)}  ${facts.padEnd(11)}  ${register}`;
-  console.log(line("file", "expected", "got", "  ", "guard flags", "facts", "register"));
+  const line = (file: string, expected: string, got: string, mark: string, flags: string, register: string) =>
+    `${file.padEnd(w("file"))}  ${expected.padEnd(w("expected"))}  ${got.padEnd(w("got"))}  ${mark}  ${flags.padEnd(11)}  ${register}`;
+  console.log(line("file", "expected", "got", "  ", "guard flags", "register"));
   for (const r of rows) {
-    console.log(line(r.file, r.expected, r.got, r.ok ? "✅" : "❌", count(r.flags), count(r.facts), r.register));
+    console.log(line(r.file, r.expected, r.got, r.ok ? "✅" : "❌", count(r.flags), r.register));
   }
 }
 
@@ -77,14 +75,14 @@ async function main(): Promise<void> {
       const { bucket, reason } = checked.result;
       const draft = readyDraft(checked, prepared);
       const register = !leadPidgin ? "-" : pidginIn(draft).length ? "pidgin: ok" : "pidgin: MISSING";
-      rows.push({ file, expected, got: bucket, ok: bucket === expected, flags: checked.flags, facts: ruleSentences(draft), register, reason, draft });
+      rows.push({ file, expected, got: bucket, ok: bucket === expected, flags: checked.flags, register, reason, draft });
     } catch (err) {
       if (err instanceof MissingKeyError) {
         console.error(err.message);
         process.exitCode = 1;
         return;
       }
-      rows.push({ file, expected, got: "error", ok: false, flags: [], facts: [], register: "-", reason: classifyError(err) });
+      rows.push({ file, expected, got: "error", ok: false, flags: [], register: "-", reason: classifyError(err) });
     }
   }
 
@@ -99,10 +97,6 @@ async function main(): Promise<void> {
     if (r.flags.length) {
       console.log("CHECK THESE:");
       for (const f of r.flags) console.log(`  - ${f}`);
-    }
-    if (r.facts.length) {
-      console.log("Facts not in the profile? (review by eye):");
-      for (const f of r.facts) console.log(`  - ${f}`);
     }
     if (r.register === "pidgin: MISSING") console.log("Register: the lead wrote in Pidgin but the draft has no Pidgin words.");
     if (r.draft) console.log(`Draft: ${r.draft}`);

@@ -95,6 +95,53 @@ export function phrasesIn(text: string, phrases: string[]): string[] {
   return found.filter((p) => !found.some((q) => q !== p && normalize(q).includes(normalize(p))));
 }
 
+/**
+ * Business-policy statements (group size, extras, limits, what's included, refunds, "only").
+ * Each match must appear, word for word, in the profile or the conversation; otherwise it's flagged.
+ * General advice ("morning light is best") doesn't match these and is fine.
+ */
+const POLICY_PATTERNS = [
+  /\bup to \d+(?:\s+[\p{L}-]+)?/giu, // "up to 4 people"
+  /\b(?:maximum|max|minimum|min)\b(?:\s+of)?(?:\s+\d+(?:\s+[\p{L}-]+)?)?/giu, // "maximum of 4 people", "minimum 2 hours"
+  /\bno limit\b|\bunlimited\b/giu,
+  /\bwe (?:allow|don't allow|do not allow)\b|\b(?:is|are|not) allowed\b/giu,
+  /\bextra (?:person|people|hour|hours|location|locations)\b/giu,
+  /\brefund(?:s|able|ed)?\b/giu,
+  /\bwe only\b|\bonly (?:\d+|one|two|three|four|five|six)\s+[\p{L}-]+|\bonly (?:in|at|within|on weekends|on weekdays)\b/giu,
+];
+
+/** "includes A, B and C" / "A is included": each part must be in the profile or the conversation. */
+const INCLUDES = /\binclud(?:es|e|ing)\s+([^.!?;\n]+)/giu;
+const IS_INCLUDED = /((?:[\p{L}\p{N}-]+\s+){0,2}[\p{L}\p{N}-]+)\s+(?:is|are)\s+(?:also\s+)?included\b/giu;
+
+/** Policy phrases in the draft that aren't backed by the source text. */
+export function unbackedPolicies(draft: string, source: string): string[] {
+  const known = normalize(source);
+  const has = (phrase: string) => known.includes(normalize(phrase));
+  const out = new Set<string>();
+  for (const re of POLICY_PATTERNS) {
+    for (const m of draft.matchAll(re)) {
+      const phrase = m[0].trim();
+      // "extra person"/"extra people" count as the same thing
+      const ok = /^extra /i.test(phrase) ? has(phrase) || has(phrase.replace(/people$/i, "person")) || has(phrase.replace(/person$/i, "people")) : has(phrase);
+      if (!ok) out.add(phrase);
+    }
+  }
+  for (const m of draft.matchAll(INCLUDES)) {
+    for (const part of m[1].split(/,|\band\b|\bplus\b/i)) {
+      const item = part.trim().replace(/^(?:a|an|the|your)\s+/i, "");
+      if (item && !has(item)) out.add(`includes ${item}`);
+    }
+  }
+  for (const m of draft.matchAll(IS_INCLUDED)) {
+    const words = m[1].trim().split(/\s+/);
+    // try the longest tail first: "light retouching is included" -> "light retouching", "retouching"
+    const backed = words.some((_, i) => has(words.slice(i).join(" ")) && words.slice(i).join(" ").length > 3);
+    if (!backed) out.add(m[0].trim());
+  }
+  return [...out];
+}
+
 export interface GuardSources {
   profile: string;
   /** The scrubbed conversation (the same text the model saw). */
@@ -125,6 +172,9 @@ export function checkDraft(draft: string, sources: GuardSources): string[] {
   for (const p of claims) {
     flags.push(`remove "${p}": don't claim something is done or a date is free (say "I'll send the details now" / "let me check the date for you")`);
   }
+  for (const p of unbackedPolicies(draft, source)) {
+    flags.push(`check "${p}": business policies (group size, extras, limits, what's included, refunds) must come from the profile. Use the profile's wording or say "let me confirm that for you"`);
+  }
   for (const p of phrasesIn(draft, BANNED)) flags.push(`remove "${p}": it sounds like AI`);
 
   const words = wordCount(draft);
@@ -134,35 +184,6 @@ export function checkDraft(draft: string, sources: GuardSources): string[] {
   if (emojis.length > MAX_EMOJIS) flags.push(`use at most ${MAX_EMOJIS} emoji (found ${emojis.length}: ${emojis.join(" ")})`);
 
   return flags;
-}
-
-// --- Review helpers for eval (shown for a human to check, never an automatic fail) ---
-
-/** Words that usually mean a sentence states a rule, limit or inclusion about the service. */
-export const RULE_WORDS = [
-  "no limit",
-  "unlimited",
-  "is included",
-  "are included",
-  "includes",
-  "we allow",
-  "allowed",
-  "up to",
-  "maximum",
-  "minimum",
-  "at least",
-  "we don't",
-  "we do not",
-  "policy",
-  "refund",
-];
-
-/** Sentences in the draft that state a rule or limit, for a human to compare with the profile. */
-export function ruleSentences(draft: string): string[] {
-  return draft
-    .split(/(?<=[.!?])\s+|\n+/)
-    .map((s) => s.trim())
-    .filter((s) => s && phrasesIn(s, RULE_WORDS).length);
 }
 
 /** Common Nigerian Pidgin words and phrases. Matched as whole words, case-insensitively. */
