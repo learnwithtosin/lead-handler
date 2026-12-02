@@ -1,9 +1,11 @@
 // CLI: npm run classify -- <conversation.txt> <profile.md> [--today=YYYY-MM-DD]
 // Scrubs the conversation, asks Gemini to classify it, checks the JSON and the draft, prints the result.
+// Fail-safe: classify() never throws for AI problems and never marks an unchecked draft as ready.
+// It returns either { status: "ready" } (draft passed every check) or { status: "handoff" } for the owner.
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { checkDraft } from "./guard.js";
-import { friendlyError, generate } from "./llm.js";
+import { CallBudget, createLlm, describeFailure, Llm, logLine, stderrLogger, type Logger } from "./llm.js";
 import { scrub, unscrub, type ScrubResult } from "./scrub.js";
 import { describeTiming, localToday, takeTodayFlag, timing } from "./timing.js";
 
@@ -21,7 +23,7 @@ export interface Classification {
 /** Profile lines the prompt needs, e.g. "- **Price range:** ₦60,000 to ₦450,000" -> {price_range}. */
 const PROFILE_FIELDS = { business_name: "Business name", offer: "Offer", price_range: "Price range", tone: "Tone" } as const;
 
-export const DEFAULT_PROMPT = "prompts/classify-v4.md";
+export const DEFAULT_PROMPT = "prompts/classify-v5.md";
 
 /** The model's reply wasn't valid JSON in the expected shape. */
 export class InvalidOutputError extends Error {}
@@ -117,58 +119,127 @@ export function prepare(rawConversation: string, profile: string, template: stri
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One answer from the model, as valid JSON. On invalid output, retries once with the reason. */
-async function ask(prompt: string, pauseMs: number): Promise<Classification> {
-  const first = await generate(prompt);
+async function ask(llm: Llm, budget: CallBudget, prompt: string, pauseMs: number, log: Logger): Promise<Classification> {
+  const first = await llm.generate(prompt, budget);
   try {
     return parseClassification(first);
   } catch (err) {
     if (!(err instanceof InvalidOutputError)) throw err;
-    console.log(`The AI's answer wasn't usable (${err.message}). Asking once more...`);
+    logLine(log, "classify", { event: "retry", reason: "invalid_json" });
     await sleep(pauseMs);
     const retry = `${prompt}\n\nYour previous reply was not usable: ${err.message}. Reply again with only the JSON object.`;
-    return parseClassification(await generate(retry));
+    return parseClassification(await llm.generate(retry, budget));
   }
 }
 
-export interface Checked {
+/** The draft passed every check and can be shown to the owner as ready to send (after their approval). */
+export interface Ready {
+  status: "ready";
   result: Classification;
-  /** Problems the guard still found after the retry. Empty means the draft passed. */
+}
+
+/** The AI couldn't produce a checked draft. The owner should reply themselves. */
+export interface Handoff {
+  status: "handoff";
+  /** e.g. "timeout", "busy", "call_limit", "daily_limit", "invalid_json", "guard_failed", "missing_key". */
+  code: string;
+  /** One short sentence for the owner. */
+  reason: string;
+  /** The AI's answer, if there was one. Its draft did NOT pass the checks: context only, never send as is. */
+  result?: Classification;
+  /** Why that draft failed the checks. */
   flags: string[];
 }
 
-/**
- * Classifies a prepared conversation, then checks the draft in code (src/guard.ts).
- * If the draft has problems, asks once more with the exact fixes; whatever is still wrong comes back as flags.
- * pauseMs: wait before each retry call (eval uses this to stay under the rate limit).
- */
-export async function classify(prepared: Prepared, profile: string, pauseMs = 0): Promise<Checked> {
-  const sources = { profile, conversation: prepared.scrubbed.text };
-  const result = await ask(prepared.prompt, pauseMs);
-  const flags = checkDraft(result.draft_reply, sources);
-  if (!flags.length) return { result, flags };
+export type Outcome = Ready | Handoff;
 
-  console.log(`The draft has ${flags.length} problem(s). Asking once more...`);
-  await sleep(pauseMs);
-  const fix = [
-    prepared.prompt,
-    "",
-    `Your previous reply was:\n${JSON.stringify(result)}`,
-    "",
-    "Fix these problems in draft_reply and return the full JSON again (keep the other fields unless they were wrong):",
-    ...flags.map((f) => `- ${f}`),
-  ].join("\n");
-  try {
-    const second = await ask(fix, pauseMs);
-    return { result: second, flags: checkDraft(second.draft_reply, sources) };
-  } catch (err) {
-    if (!(err instanceof InvalidOutputError)) throw err;
-    return { result, flags }; // the fix attempt came back broken: keep the first answer and its flags
+export interface ClassifyOptions {
+  /** Defaults to Gemini with settings from .env. Tests pass a fake. */
+  llm?: Llm;
+  log?: Logger;
+  /** Wait before each JSON or guard retry (eval uses this to stay under the rate limit). */
+  pauseMs?: number;
+}
+
+function handoff(err: unknown, context?: { result: Classification; flags: string[] }): Handoff {
+  if (err instanceof InvalidOutputError) {
+    return {
+      status: "handoff",
+      code: "invalid_json",
+      reason: "The AI's answer wasn't in the expected format, even after one retry.",
+      result: context?.result,
+      flags: context?.flags ?? [],
+    };
+  }
+  return { status: "handoff", ...describeFailure(err), result: context?.result, flags: context?.flags ?? [] };
+}
+
+/**
+ * Classifies a prepared conversation (one incoming message), then checks the draft in code (src/guard.ts).
+ * If the draft has problems, asks once more with the exact fixes. All model calls for this message share
+ * one budget (LLM_MAX_CALLS_PER_MESSAGE). Never throws for AI problems: returns a handoff instead.
+ */
+export async function classify(prepared: Prepared, profile: string, options: ClassifyOptions = {}): Promise<Outcome> {
+  const log = options.log ?? stderrLogger;
+  const pauseMs = options.pauseMs ?? 0;
+  const outcome = await run();
+  logLine(log, "classify", {
+    outcome: outcome.status,
+    code: outcome.status === "handoff" ? outcome.code : undefined,
+    flags: outcome.status === "handoff" && outcome.flags.length ? outcome.flags.length : undefined,
+  });
+  return outcome;
+
+  async function run(): Promise<Outcome> {
+    let llm: Llm;
+    try {
+      llm = options.llm ?? createLlm(log);
+    } catch (err) {
+      return handoff(err);
+    }
+    const budget = llm.newBudget();
+    const sources = { profile, conversation: prepared.scrubbed.text };
+
+    let result: Classification;
+    try {
+      result = await ask(llm, budget, prepared.prompt, pauseMs, log);
+    } catch (err) {
+      return handoff(err);
+    }
+    const flags = checkDraft(result.draft_reply, sources);
+    if (!flags.length) return { status: "ready", result };
+
+    logLine(log, "classify", { event: "retry", reason: "guard", flags: flags.length });
+    await sleep(pauseMs);
+    const fix = [
+      prepared.prompt,
+      "",
+      `Your previous reply was:\n${JSON.stringify(result)}`,
+      "",
+      "Fix these problems in draft_reply and return the full JSON again (keep the other fields unless they were wrong):",
+      ...flags.map((f) => `- ${f}`),
+    ].join("\n");
+    let second: Classification;
+    try {
+      second = await ask(llm, budget, fix, pauseMs, log);
+    } catch (err) {
+      return handoff(err, { result, flags }); // the fix attempt failed: the first draft (with its flags) is context only
+    }
+    const secondFlags = checkDraft(second.draft_reply, sources);
+    if (!secondFlags.length) return { status: "ready", result: second };
+    return {
+      status: "handoff",
+      code: "guard_failed",
+      reason: `The draft still failed ${secondFlags.length} check(s) after one retry.`,
+      result: second,
+      flags: secondFlags,
+    };
   }
 }
 
-/** The draft as the business owner will send it: first names back in, scrubbed details restored. */
-export const readyDraft = (checked: Checked, prepared: Prepared) =>
-  unscrub(checked.result.draft_reply, prepared.scrubbed.mapping, { firstNames: true });
+/** A draft as the business owner will see it: first names back in, scrubbed details restored. */
+export const restoreNames = (result: Classification, prepared: Prepared) =>
+  unscrub(result.draft_reply, prepared.scrubbed.mapping, { firstNames: true });
 
 function readInput(path: string, what: string): string {
   try {
@@ -190,11 +261,27 @@ export function load(conversationPath: string, profilePath: string, promptPath =
   }
 }
 
-/** Friendly one-liner for anything classify() throws. */
-export const classifyError = (err: unknown) =>
-  err instanceof InvalidOutputError
-    ? "The AI's answer still wasn't in the expected format after one retry. Try again, or check the prompt."
-    : friendlyError(err, "classifying the conversation");
+/** Prints an outcome for a person at the terminal. */
+export function printOutcome(outcome: Outcome, prepared: Prepared): void {
+  if (outcome.status === "ready") {
+    console.log(JSON.stringify(outcome.result, null, 2));
+    console.log("\nDraft reply (passed all checks; read and approve before sending, nothing is sent automatically):\n");
+    console.log(restoreNames(outcome.result, prepared));
+    return;
+  }
+  console.log(`HANDOFF TO OWNER (${outcome.code}): ${outcome.reason}`);
+  console.log("Please reply to this lead yourself.");
+  if (outcome.result) {
+    console.log("\nThe AI's answer, for context only:\n");
+    console.log(JSON.stringify(outcome.result, null, 2));
+    if (outcome.flags.length) {
+      console.log("\nCHECK THESE:");
+      for (const f of outcome.flags) console.log(`  - ${f}`);
+    }
+    console.log("\nDraft that did NOT pass the checks (do not send as is):\n");
+    console.log(restoreNames(outcome.result, prepared));
+  }
+}
 
 async function main(): Promise<void> {
   let parsed: ReturnType<typeof takeTodayFlag>;
@@ -219,21 +306,9 @@ async function main(): Promise<void> {
   const { profile, prepared } = loaded;
   for (const w of prepared.warnings) console.warn(`Warning: ${w}`);
 
-  try {
-    const checked = await classify(prepared, profile);
-    console.log(JSON.stringify(checked.result, null, 2));
-    console.log("\nDraft reply (read and edit before sending; nothing is sent automatically):\n");
-    if (checked.flags.length) {
-      console.log("CHECK THESE:");
-      for (const f of checked.flags) console.log(`  - ${f}`);
-      console.log("");
-    }
-    console.log(readyDraft(checked, prepared));
-  } catch (err) {
-    console.error(err);
-    console.error(`\n${classifyError(err)}`);
-    process.exitCode = 1;
-  }
+  const outcome = await classify(prepared, profile);
+  printOutcome(outcome, prepared);
+  if (outcome.status === "handoff") process.exitCode = 2; // 2 = handed to the owner (1 = bad input)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

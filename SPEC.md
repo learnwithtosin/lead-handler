@@ -20,28 +20,40 @@ Small businesses and startups whose leads go quiet after asking a price.
    - Email addresses become `[EMAIL n]`.
    - Speaker names on `dd/mm/yyyy, hh:mm - Name: message` lines become `Business` (if they match the profile's `Business name`) or `Client 1`, `Client 2`... in order of first appearance. The same names inside message text are replaced too.
    - The placeholder-to-original mapping is kept in memory only, never written to disk.
-3. **Classify** (`src/classify.ts`): fill `prompts/classify-v4.md` and send it to Gemini. Placeholders: `{business_name}`, `{offer}`, `{price_range}`, `{tone}` (from the profile's `Business name`, `Offer`, `Price range`, `Tone` lines), `{profile}` (whole profile), `{timing}` (today's date, how many days ago the lead and the business last wrote, and whether the business's last message is unanswered; `--today=YYYY-MM-DD` overrides today) and `{conversation}` (scrubbed chat). If the profile is missing one of those lines, stop with a message naming it.
+3. **Classify** (`src/classify.ts`): fill `prompts/classify-v5.md` and send it to Gemini. Placeholders: `{business_name}`, `{offer}`, `{price_range}`, `{tone}` (from the profile's `Business name`, `Offer`, `Price range`, `Tone` lines), `{profile}` (whole profile), `{timing}` (today's date, how many days ago the lead and the business last wrote, and whether the business's last message is unanswered; `--today=YYYY-MM-DD` overrides today) and `{conversation}` (scrubbed chat). If the profile is missing one of those lines, stop with a message naming it.
 4. **Validate** the reply as JSON. All five fields are required:
    - `bucket`: one of `hot`, `warm`, `lukewarm`, `cold`, `not_interested`
    - `reason`: non-empty string
    - `objection`: one of `price`, `timing`, `trust`, `none`
    - `next_step`: non-empty string
    - `draft_reply`: non-empty string
-   If it's invalid, retry once, telling the model what was wrong. If it's still invalid, print a friendly error.
+   If it's invalid, retry once, telling the model what was wrong. If it's still invalid, hand off (`invalid_json`).
 5. **Guard** (`src/guard.ts`) the draft in code. Flags:
    - ₦ amounts, percentages and dates (dd/mm, "14 December", "Dec 14th") not in the profile or the conversation. WhatsApp timestamps don't count as sources.
    - Completed-action claims: "I've sent", "I have sent", "already sent", "is free", "removed", "taken you off", "unsubscribed you", and "is available" when it's about a date or time.
-   - Business policies not backed word for word by the profile or the conversation: "up to X people", "maximum"/"minimum", "no limit"/"unlimited", "we allow"/"allowed", "extra person/hours", "refund", "we only"/"only N <thing>", and each item after "includes" or before "is included". General advice (best light, what to wear) isn't checked.
+   - Business policies not backed word for word by the profile or the conversation: "up to X people", "maximum"/"minimum", "no limit"/"unlimited", "we allow"/"allowed", "extra person/persons/people/guests/hours" (any people-word backs any other), "refund", "we only"/"only N <thing>", and each item after "includes" or before "is included". General advice (best light, what to wear) isn't checked.
    - Banned phrases (`BANNED` in guard.ts), over 60 words, em dashes, more than one emoji.
-   If anything is flagged, retry once listing the exact fixes. If still flagged, print "CHECK THESE:" above the draft.
-6. **Print** the JSON (still scrubbed) and the draft reply with clients' first names put back locally ("Hi Zed and Yemi"), labelled as needing approval.
+   If anything is flagged, retry once listing the exact fixes. If still flagged, hand off (`guard_failed`) with the failed draft as context and "CHECK THESE:".
+6. **Outcome**: `ready` (the draft passed every check) or `handoff` (code + one-sentence reason for the owner). `classify()` never throws for AI problems and never marks an unchecked draft as ready.
+7. **Print**: for `ready`, the JSON (still scrubbed) and the draft with clients' first names put back locally ("Hi Zed and Yemi"), labelled as needing approval. For `handoff`, "HANDOFF TO OWNER (<code>): <reason>", plus the failed draft as context only if there is one. Exit code 0 ready, 2 handoff, 1 bad input.
+
+## AI limits and logging (`src/llm.ts`)
+
+- Models: `GEMINI_MODEL` (default `gemini-3.8-flash`), `GEMINI_FALLBACK_MODEL` (default `gemini-flash-lite-latest`, `none` to skip).
+- On busy (429/503) or timeout: retry the main model once after 2 s, then the fallback once. Other errors (bad key, wrong model name, bad request) aren't retried.
+- Per-call timeout: `LLM_CALL_TIMEOUT_SECONDS` (default 30). The request is cancelled.
+- Per-message cap: `LLM_MAX_CALLS_PER_MESSAGE` (default 4), shared by retries, fallback, the JSON retry and the guard retry. Reached: handoff `call_limit`.
+- Daily cap: `LLM_DAILY_CALL_LIMIT` (default 200), counted per local date in `LLM_USAGE_FILE` (default `data/llm-usage.json`, ignored by git, numbers only). Reached: handoff `daily_limit` without calling the AI. One process at a time.
+- Logs: one line per model call to stderr: `<ISO time> llm_call model=<m> latency_ms=<n> result=ok|fail reason=<code>`, plus `classify` lines for retries and the outcome. Codes only, never message text, error messages or customer details.
+
+Handoff codes: `missing_key`, `config`, `daily_limit`, `call_limit`, `timeout`, `busy`, `rate_limited`, `auth`, `model_not_found`, `bad_request`, `empty_response`, `invalid_json`, `guard_failed`, `error`.
 
 ## Eval
 
 `npm run eval [-- <prompt.md> [<profile.md>]]` runs every `samples/*.txt`, compares the bucket with the sample's `EXPECTED: <bucket>` first line, and prints a table (file, expected, got, ✅/❌, guard flags), the score (e.g. "9/10"), then each sample's reason, flags and draft. It waits 2 seconds between model calls and uses a fixed today (2026-11-28, or `--today=`).
-Extra column, for review rather than scoring: **register** (for leads who wrote in Pidgin, whether the draft has Pidgin words). Policy statements are guard flags now, so they show in the **guard flags** column.
+Also shown: **status** (`ready` or `handoff:<code>`), drafts ready out of total, and **register**, a two-way language check for review (not scored): `pidgin: ok` / `pidgin: MISSING` for leads who wrote in Pidgin, `english: ok` / `english: PIDGIN LEAK` for leads who didn't. Eval stops early on handoffs that would repeat for every sample (missing key, bad config, daily limit, bad key, wrong model).
 
-If `.env` or `GEMINI_API_KEY` is missing, print: "Copy .env.example to .env and add your Gemini key."
+If `.env` or `GEMINI_API_KEY` is missing, hand off with: "Copy .env.example to .env and add your Gemini key."
 
 ## Not in v1
 

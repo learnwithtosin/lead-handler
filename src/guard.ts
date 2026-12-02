@@ -105,7 +105,7 @@ const POLICY_PATTERNS = [
   /\b(?:maximum|max|minimum|min)\b(?:\s+of)?(?:\s+\d+(?:\s+[\p{L}-]+)?)?/giu, // "maximum of 4 people", "minimum 2 hours"
   /\bno limit\b|\bunlimited\b/giu,
   /\bwe (?:allow|don't allow|do not allow)\b|\b(?:is|are|not) allowed\b/giu,
-  /\bextra (?:person|people|hour|hours|location|locations)\b/giu,
+  /\bextra (?:person|persons|people|guest|guests|hour|hours|location|locations)\b/giu,
   /\brefund(?:s|able|ed)?\b/giu,
   /\bwe only\b|\bonly (?:\d+|one|two|three|four|five|six)\s+[\p{L}-]+|\bonly (?:in|at|within|on weekends|on weekdays)\b/giu,
 ];
@@ -113,6 +113,16 @@ const POLICY_PATTERNS = [
 /** "includes A, B and C" / "A is included": each part must be in the profile or the conversation. */
 const INCLUDES = /\binclud(?:es|e|ing)\s+([^.!?;\n]+)/giu;
 const IS_INCLUDED = /((?:[\p{L}\p{N}-]+\s+){0,2}[\p{L}\p{N}-]+)\s+(?:is|are)\s+(?:also\s+)?included\b/giu;
+
+/** Words for "a person" in "extra person/persons/people/guest/guests"; any of them backs any other. */
+const PEOPLE = ["person", "persons", "people", "guest", "guests"];
+
+/** "extra persons" is backed by "extra person" in the profile; "extra hours" by "extra hour", and so on. */
+function extraBacked(phrase: string, has: (p: string) => boolean): boolean {
+  const noun = phrase.split(/\s+/)[1].toLowerCase();
+  const variants = PEOPLE.includes(noun) ? PEOPLE : [noun, noun.replace(/s$/, ""), `${noun.replace(/s$/, "")}s`];
+  return variants.some((v) => has(`extra ${v}`));
+}
 
 /** Policy phrases in the draft that aren't backed by the source text. */
 export function unbackedPolicies(draft: string, source: string): string[] {
@@ -122,8 +132,7 @@ export function unbackedPolicies(draft: string, source: string): string[] {
   for (const re of POLICY_PATTERNS) {
     for (const m of draft.matchAll(re)) {
       const phrase = m[0].trim();
-      // "extra person"/"extra people" count as the same thing
-      const ok = /^extra /i.test(phrase) ? has(phrase) || has(phrase.replace(/people$/i, "person")) || has(phrase.replace(/person$/i, "people")) : has(phrase);
+      const ok = /^extra /i.test(phrase) ? extraBacked(phrase, has) : has(phrase);
       if (!ok) out.add(phrase);
     }
   }
@@ -192,4 +201,15 @@ export const PIDGIN = ["abeg", "wan", "dey", "na", "sharp", "no wahala", "oya", 
 export function pidginIn(text: string): string[] {
   const lower = normalize(text);
   return PIDGIN.filter((w) => new RegExp(`(?<![\\p{L}'])${w.replace(/ /g, "\\s+")}(?![\\p{L}'])`, "u").test(lower));
+}
+
+/**
+ * Does the draft match the lead's language? Two-way: a Pidgin lead should get some Pidgin,
+ * an English lead should get none. Used by eval (review only, not a guard flag).
+ */
+export function registerCheck(leadText: string, draft: string): { label: string; ok: boolean; words: string[] } {
+  const leadPidgin = pidginIn(leadText).length > 0;
+  const words = pidginIn(draft);
+  if (leadPidgin) return words.length ? { label: "pidgin: ok", ok: true, words } : { label: "pidgin: MISSING", ok: false, words };
+  return words.length ? { label: "english: PIDGIN LEAK", ok: false, words } : { label: "english: ok", ok: true, words };
 }

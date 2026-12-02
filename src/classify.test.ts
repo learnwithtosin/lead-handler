@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { parseToday } from "./timing.js";
 import { buildPrompt, InvalidOutputError, parseClassification, prepare, profileField, splitExpected } from "./classify.js";
-import { friendlyError, MissingKeyError } from "./llm.js";
+import { describeFailure, MissingKeyError } from "./llm.js";
 
 const valid = {
   bucket: "lukewarm",
@@ -58,7 +58,7 @@ test("profileField reads bold and plain forms", () => {
 });
 
 test("missing key gives the setup message", () => {
-  assert.equal(friendlyError(new MissingKeyError()), "Copy .env.example to .env and add your Gemini key.");
+  assert.deepEqual(describeFailure(new MissingKeyError()), { code: "missing_key", reason: "Copy .env.example to .env and add your Gemini key." });
 });
 
 test("splitExpected reads the label and removes it", () => {
@@ -71,7 +71,7 @@ test("splitExpected reads the label and removes it", () => {
 
 test("every sample has a valid EXPECTED line that never reaches the prompt", () => {
   const profile = readFileSync("profiles/example-photographer.md", "utf8");
-  for (const version of ["v1", "v2", "v3", "v4"]) {
+  for (const version of ["v1", "v2", "v3", "v4", "v5"]) {
     const template = readFileSync(`prompts/classify-${version}.md`, "utf8");
     for (const file of readdirSync("samples").filter((f) => f.endsWith(".txt"))) {
       const prepared = prepare(readFileSync(`samples/${file}`, "utf8"), profile, template);
@@ -83,9 +83,9 @@ test("every sample has a valid EXPECTED line that never reaches the prompt", () 
   }
 });
 
-test("v4 prompt gets the timing block, dated against eval's fixed today", () => {
+test("v5 prompt gets the timing block, dated against eval's fixed today", () => {
   const profile = readFileSync("profiles/example-photographer.md", "utf8");
-  const template = readFileSync("prompts/classify-v4.md", "utf8");
+  const template = readFileSync("prompts/classify-v5.md", "utf8");
   const today = parseToday("2026-11-28");
   const cold = prepare(readFileSync("samples/cold-wedding-10-days.txt", "utf8"), profile, template, today).prompt;
   assert.match(cold, /Today's date: 2026-11-28\nLead's last message was 10 days ago\.\nThe business hasn't replied yet\./);

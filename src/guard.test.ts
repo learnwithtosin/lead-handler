@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkDraft, pidginIn, unbackedPolicies, wordCount } from "./guard.js";
+import { checkDraft, pidginIn, registerCheck, unbackedPolicies, wordCount } from "./guard.js";
 
 const profile = `- **Price range:** ₦60,000 to ₦450,000
 - **Payment terms:** Deposit: 50% to book; balance on the day.
@@ -113,6 +113,7 @@ test("policies backed by the profile pass", () => {
   assert.deepEqual(policies("Two extra people? Half-Day includes 150 edited photos and an online gallery."), []);
   assert.deepEqual(policies("15 edited photos are included. Morning light is best, wear plain colours."), []);
   assert.deepEqual(policies("It's only ₦60,000 for 1 hour."), []); // price "only" isn't a policy
+  assert.deepEqual(policies("Extra persons are ₦10,000 each, extra guests too."), []); // profile says "extra person"
 });
 
 test("policies not in the profile are flagged", () => {
@@ -124,6 +125,7 @@ test("policies not in the profile are flagged", () => {
   assert.deepEqual(policies("Mini Portrait includes makeup and 15 edited photos."), ["includes makeup"]);
   assert.deepEqual(policies("Light retouching is included."), ["Light retouching is included"]);
   assert.deepEqual(policies("Extra hours are ₦20,000."), ["Extra hours"]);
+  assert.deepEqual(unbackedPolicies("Extra guests welcome.", "Mini Portrait: 1 hour"), ["Extra guests"]);
 });
 
 test("an unbacked policy becomes a guard flag", () => {
@@ -135,4 +137,16 @@ test("an unbacked policy becomes a guard flag", () => {
 test("pidginIn finds whole Pidgin words only", () => {
   assert.deepEqual(pidginIn("Abeg, no wahala! I wan book"), ["abeg", "wan", "no wahala"]);
   assert.deepEqual(pidginIn("Wanted nachos, nothing else. Sharpen it"), []);
+});
+
+test("register check is two-way", () => {
+  const pidginLead = "Client 1: abeg how much for birthday shoot";
+  const englishLead = "Client 1: Hi, how much for a wedding?";
+  assert.equal(registerCheck(pidginLead, "Hi Tolu! E dey, na ₦60,000. Abeg send your date.").label, "pidgin: ok");
+  assert.equal(registerCheck(pidginLead, "Hi Tolu! It's ₦60,000. Which date?").label, "pidgin: MISSING");
+  assert.equal(registerCheck(englishLead, "Hi Emeka! It's ₦450,000. Which date?").label, "english: ok");
+  const leak = registerCheck(englishLead, "Hi Emeka! Which date you dey plan? Make I check am.");
+  assert.equal(leak.label, "english: PIDGIN LEAK");
+  assert.equal(leak.ok, false);
+  assert.deepEqual(leak.words, ["dey"]);
 });
