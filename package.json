@@ -10,14 +10,19 @@
   "scripts": {
     "classify": "tsx src/classify.ts",
     "eval": "tsx src/eval.ts",
+    "server": "tsx src/server.ts",
+    "simulate": "tsx src/simulate.ts",
+    "queue": "tsx src/queue.ts",
     "test": "tsx --test src/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
+    "better-sqlite3": "^13.2.0",
     "dotenv": "^18.0.10"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^22.20.5",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"

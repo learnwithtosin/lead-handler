@@ -9,7 +9,7 @@ You give it a lead's WhatsApp conversation and your business profile. It:
 3. Prints the result as JSON (bucket, reason, objection, next step) plus a draft reply **for you to read, edit and send yourself**.
 4. If the AI fails for any reason (timeout, busy, bad answer, a draft that keeps failing the checks, a limit reached), it hands the lead back to you with a short reason instead. An unchecked draft is never shown as ready.
 
-Nothing is ever sent to the lead automatically.
+The command-line tools never send anything. The WhatsApp webhook server (below) sends a reply on its own only in one narrow case, and by default (`SEND_MODE=dry-run`) it only logs that it *would* send.
 
 ## Who it's for
 
@@ -18,7 +18,7 @@ Nothing is ever sent to the lead automatically.
 ## Not for
 
 - Spam or mass messaging.
-- Sending messages without a human approving them first.
+- Sending messages without a human approving them first, except a short reply that only repeats facts from your profile (see "WhatsApp webhook server").
 
 ## Setup
 
@@ -45,6 +45,25 @@ Limits (in `.env`, see `.env.example`): each model call times out after `LLM_CAL
 The conversation file must be a WhatsApp export (`dd/mm/yyyy, hh:mm - Name: message`).
 The speaker whose name matches `Business name` in the profile is labelled `Business`; everyone else becomes `Client 1`, `Client 2`, and so on.
 
+## WhatsApp webhook server
+
+Not connected to Meta yet: test it locally with the simulator. Nothing here contacts Meta while `SEND_MODE=dry-run` (the default).
+
+```bash
+# in .env: WA_VERIFY_TOKEN and WA_APP_SECRET (any long random strings for local testing)
+npm run server                    # listens on PORT (3000); logs go to stderr
+npm run simulate -- "How much is the mini portrait?" --name="Ada Test"   # signed fake message to 127.0.0.1
+npm run simulate -- --type=image  # a non-text message
+npm run queue                     # what's waiting for you
+```
+
+For each customer, the server waits `BURST_WAIT_SECONDS` (8) after their last message and then classifies the whole conversation once. It then either:
+
+- **sends** the draft (dry-run: logs "would send"), only with `AUTO_SEND=true` (default `false`: everything is queued) and only if the draft passed every check, the customer wrote in the last 24 hours, and neither the customer nor the draft touches dates/availability, prices being negotiated or discounts, complaints, opting out, or a promise to check something; or
+- **queues it for you** (`npm run queue`): `HANDOFF` (reply yourself: the AI failed, a photo/voice note, or a send failed), `DRAFT TO APPROVE` (a checked draft that needs you, e.g. about availability), or `NEEDS A TEMPLATE` (the customer's last message is over 24 hours old, so WhatsApp only allows a template).
+
+Conversations, messages, decisions and the queue are stored in `data/lead-handler.db` (ignored by git) and deleted after `RETENTION_DAYS` (30) without activity. Logs never contain message text, names or numbers.
+
 ## Files
 
 - `src/scrub.ts`: removes personal details. The name mapping lives in memory only and is never written to disk.
@@ -52,6 +71,11 @@ The speaker whose name matches `Business name` in the profile is labelled `Busin
 - `src/guard.ts`: checks the draft in code: invented ₦ amounts, percentages and dates, "already sent"/"is free" claims, AI-sounding phrases, business policies not in the profile (group size, extras, limits, what's included, refunds), 60-word limit, em dashes, emoji count. One retry with the exact fixes; if it still fails, a handoff with a "CHECK THESE:" list.
 - `src/timing.ts`: how many days ago the lead and the business last wrote, from the chat timestamps (dd/mm/yyyy).
 - `src/eval.ts`: `npm run eval`. Uses a fixed today (2026-11-28) so scores don't change day to day; samples are dated against it.
+- `src/transport.ts`: the only code that knows Meta's format: `MetaCloudAdapter` (signature check, payload parsing, sending or dry-run) and `FakeAdapter` for tests.
+- `src/webhook.ts`: the server: `GET/POST /webhook`, dedupe, bursts, classify, then send or queue.
+- `src/decide.ts`: when a reply may be sent automatically, the 24-hour rule, and turning stored messages into the chat lines `prepare()` reads.
+- `src/store.ts`: SQLite storage and retention.
+- `src/server.ts`, `src/simulate.ts`, `src/queue.ts`: `npm run server`, `simulate`, `queue`.
 - `src/llm.ts`: the only file that talks to Gemini. Retries, fallback model, per-call timeout, per-message and daily call caps, and the one-line-per-call log. The model client can be swapped (tests use a fake).
 - `prompts/classify-v5.md`: the classification prompt (default). `v1` to `v4` are kept for comparison.
 - `profiles/`: one business profile per file. Keep the `Business name`, `Offer`, `Price range` and `Tone` lines; the prompt uses them.

@@ -114,9 +114,10 @@ export interface LlmConfig {
   usageFile: string;
 }
 
-type Env = Record<string, string | undefined>;
+export type Env = Record<string, string | undefined>;
 
-function envValue(env: Env, name: string): string | undefined {
+/** A setting from .env, trimmed; blank or a "your-..." placeholder counts as not set. */
+export function envValue(env: Env, name: string): string | undefined {
   const value = env[name]?.trim();
   return value && !value.startsWith("your-") ? value : undefined;
 }

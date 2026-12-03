@@ -1,0 +1,193 @@
+// WhatsApp transport: the only code that knows Meta's payload format, kept apart from the business logic.
+// MetaCloudAdapter is the real one (Cloud API format); FakeAdapter records sends for tests.
+// SEND_MODE=dry-run (the default) never contacts Meta: sendText only logs "would send" with the length and a hash.
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { logLine, type Logger } from "./llm.js";
+
+export interface IncomingMessage {
+  /** WhatsApp message ID ("wamid..."), used to drop duplicates. */
+  id: string;
+  /** The customer's WhatsApp number (wa_id) as Meta sends it. Needed to reply; never logged. */
+  from: string;
+  /** WhatsApp profile name, if Meta sent one. */
+  name?: string;
+  at: Date;
+  /** Only text is handled for now; images, voice notes, stickers... are "non_text" (handed to the owner). */
+  kind: "text" | "non_text";
+  text?: string;
+  /** Meta's message type ("text", "image", "audio"...). Safe to log. */
+  type: string;
+}
+
+export interface Transport {
+  /** Checks X-Hub-Signature-256 against the raw request body. */
+  verifySignature(rawBody: Buffer, header: string | undefined): boolean;
+  /** Customer messages in a webhook body. Status updates (sent, delivered, read) are ignored. */
+  parseIncoming(body: unknown): IncomingMessage[];
+  sendText(to: string, text: string): Promise<void>;
+}
+
+export type SendMode = "dry-run" | "live";
+
+/** "sha256=<hex>", as Meta signs webhook bodies with the app secret. */
+export function signBody(rawBody: Buffer | string, appSecret: string): string {
+  return `sha256=${createHmac("sha256", appSecret).update(rawBody).digest("hex")}`;
+}
+
+export function verifyMetaSignature(rawBody: Buffer, header: string | undefined, appSecret: string): boolean {
+  if (!header || !appSecret) return false;
+  const expected = Buffer.from(signBody(rawBody, appSecret));
+  const given = Buffer.from(header.trim());
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
+/** A short keyed hash of a number, so logs can tell customers apart without showing who they are. */
+export const hashId = (value: string, key: string) => createHmac("sha256", key).update(value).digest("hex").slice(0, 12);
+
+/** Untrusted JSON: every field is checked before use. */
+const list = (value: any): any[] => (Array.isArray(value) ? value : []);
+
+/** Reads customer messages from a Cloud API webhook body ({ object: "whatsapp_business_account", entry: [...] }). */
+export function parseMetaPayload(body: unknown): IncomingMessage[] {
+  const root = body as any;
+  if (root?.object !== "whatsapp_business_account") return [];
+  const out: IncomingMessage[] = [];
+  for (const entry of list(root.entry)) {
+    for (const change of list(entry?.changes)) {
+      if (change?.field !== "messages") continue;
+      const value = change.value ?? {};
+      const names = new Map<string, string>();
+      for (const c of list(value.contacts)) {
+        if (typeof c?.wa_id === "string" && typeof c?.profile?.name === "string") names.set(c.wa_id, c.profile.name);
+      }
+      for (const m of list(value.messages)) {
+        if (typeof m?.id !== "string" || typeof m?.from !== "string") continue;
+        const seconds = Number(m.timestamp);
+        const text = m.type === "text" && typeof m.text?.body === "string" && m.text.body.trim() ? m.text.body : undefined;
+        out.push({
+          id: m.id,
+          from: m.from,
+          name: names.get(m.from)?.trim() || undefined,
+          at: Number.isFinite(seconds) && seconds > 0 ? new Date(seconds * 1000) : new Date(),
+          kind: text ? "text" : "non_text",
+          text,
+          type: typeof m.type === "string" && /^[a-z_]{1,20}$/.test(m.type) ? m.type : "unknown",
+        });
+      }
+      // value.statuses (sent/delivered/read receipts) are ignored for now.
+    }
+  }
+  return out;
+}
+
+export interface FakeMessage {
+  from: string;
+  name?: string;
+  text?: string;
+  /** "text" (default) or e.g. "image" for a non-text message. */
+  type?: string;
+  id?: string;
+  at?: Date;
+}
+
+/** A webhook body in Meta's format, for the simulator and tests. */
+export function metaPayload(messages: FakeMessage[], phoneNumberId = "000000000000000") {
+  return {
+    object: "whatsapp_business_account",
+    entry: [
+      {
+        id: "0",
+        changes: [
+          {
+            field: "messages",
+            value: {
+              messaging_product: "whatsapp",
+              metadata: { display_phone_number: "15550000000", phone_number_id: phoneNumberId },
+              contacts: messages.map((m) => ({ profile: { name: m.name ?? "" }, wa_id: m.from })),
+              messages: messages.map((m) => {
+                const type = m.type ?? "text";
+                return {
+                  from: m.from,
+                  id: m.id ?? `wamid.FAKE${randomUUID().replace(/-/g, "")}`,
+                  timestamp: String(Math.floor((m.at ?? new Date()).getTime() / 1000)),
+                  type,
+                  ...(type === "text" ? { text: { body: m.text ?? "" } } : { [type]: { id: "fake-media-id" } }),
+                };
+              }),
+            },
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export interface MetaConfig {
+  appSecret: string;
+  sendMode: SendMode;
+  accessToken?: string;
+  phoneNumberId?: string;
+}
+
+/** Graph API version for sending. Check it against Meta's docs when live sending is switched on. */
+export const GRAPH_VERSION = "v23.0";
+const SEND_TIMEOUT_MS = 15_000;
+
+export class MetaCloudAdapter implements Transport {
+  constructor(
+    private readonly config: MetaConfig,
+    private readonly log: Logger,
+    private readonly fetchFn: typeof fetch = fetch,
+  ) {}
+
+  verifySignature(rawBody: Buffer, header: string | undefined): boolean {
+    return verifyMetaSignature(rawBody, header, this.config.appSecret);
+  }
+
+  parseIncoming(body: unknown): IncomingMessage[] {
+    return parseMetaPayload(body);
+  }
+
+  async sendText(to: string, text: string): Promise<void> {
+    const fields = { mode: this.config.sendMode, to: hashId(to, this.config.appSecret), length: text.length };
+    if (this.config.sendMode !== "live") {
+      logLine(this.log, "wa_send", { ...fields, result: "would_send" });
+      return;
+    }
+    const { accessToken, phoneNumberId } = this.config;
+    if (!accessToken || !phoneNumberId) throw new Error("Live sending needs WA_ACCESS_TOKEN and WA_PHONE_NUMBER_ID.");
+    const res = await this.fetchFn(`https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ messaging_product: "whatsapp", recipient_type: "individual", to, type: "text", text: { preview_url: false, body: text } }),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      logLine(this.log, "wa_send", { ...fields, result: "fail", status: res.status });
+      throw new Error(`WhatsApp send failed: HTTP ${res.status}`);
+    }
+    logLine(this.log, "wa_send", { ...fields, result: "ok" });
+  }
+}
+
+/** For tests: parses and verifies like Meta, records sends instead of sending. */
+export class FakeAdapter implements Transport {
+  readonly sent: { to: string; text: string }[] = [];
+  /** Set to make the next sends fail. */
+  failSends = false;
+
+  constructor(readonly appSecret = "test-app-secret") {}
+
+  verifySignature(rawBody: Buffer, header: string | undefined): boolean {
+    return verifyMetaSignature(rawBody, header, this.appSecret);
+  }
+
+  parseIncoming(body: unknown): IncomingMessage[] {
+    return parseMetaPayload(body);
+  }
+
+  async sendText(to: string, text: string): Promise<void> {
+    if (this.failSends) throw new Error("fake send failed");
+    this.sent.push({ to, text });
+  }
+}
