@@ -1,5 +1,5 @@
-// SQLite storage (data/lead-handler.db, ignored by git): conversations, messages, decisions, the owner queue
-// and seen message IDs. The customer's number is stored once, in conversations.wa_id, because it's needed to reply.
+// SQLite storage (data/lead-handler.db, ignored by git): conversations, messages, decisions, the owner queue,
+// seen message IDs, and the owner's WhatsApp chat with the server (Stage 4). The customer's number is stored once, in conversations.wa_id, because it's needed to reply.
 // Times are ISO strings (UTC). Old conversations are deleted after RETENTION_DAYS (see deleteOlderThan).
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -36,6 +36,11 @@ export interface MessageRow {
 /** handoff: the owner replies themselves. draft: a checked draft waiting for approval. needs_template: 24h window closed. */
 export type QueueKind = "handoff" | "draft" | "needs_template";
 
+/** How an item was closed: sent (the draft, as is), edited (the owner's text), skipped, or superseded (a newer item replaced it). */
+export type Resolution = "sent" | "edited" | "skipped" | "superseded";
+/** Whether the owner was told on WhatsApp. needs_owner_template: the owner's 24h window was closed (sent when they next write). */
+export type NudgeStatus = "sent" | "needs_owner_template" | "failed" | "not_configured";
+
 export interface QueueRow {
   id: number;
   conversation_id: number;
@@ -49,8 +54,22 @@ export interface QueueRow {
   flags: string;
   status: "open" | "done";
   created_at: string;
+  nudge_status: NudgeStatus | null;
+  nudged_at: string | null;
+  resolution: Resolution | null;
+  closed_at: string | null;
+  /** The owner's last edit that failed the checks, waiting for "force N". */
+  pending_edit: string | null;
   name: string | null;
   wa_id: string;
+}
+
+export interface OwnerChatRow {
+  id: number;
+  direction: "in" | "out";
+  text: string;
+  at: string;
+  item_id: number | null;
 }
 
 export interface DecisionInput {
@@ -110,7 +129,23 @@ CREATE TABLE IF NOT EXISTS seen_messages (
   wa_message_id TEXT PRIMARY KEY,
   seen_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS owner_state (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS owner_chat (
+  id INTEGER PRIMARY KEY,
+  direction TEXT NOT NULL,
+  text TEXT NOT NULL,
+  at TEXT NOT NULL,
+  item_id INTEGER
+);
 `;
+
+/** Columns added to owner_queue after Stage 3; existing databases get them on startup. */
+const QUEUE_COLUMNS = ["nudge_status TEXT", "nudged_at TEXT", "resolution TEXT", "closed_at TEXT", "pending_edit TEXT"];
+
+const QUEUE_SELECT = "SELECT q.*, c.name, c.wa_id FROM owner_queue q JOIN conversations c ON c.id = q.conversation_id";
 
 export class Store {
   readonly db: Database.Database;
@@ -122,6 +157,10 @@ export class Store {
     if (path !== ":memory:") this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SCHEMA);
+    const have = new Set((this.db.prepare("PRAGMA table_info(owner_queue)").all() as { name: string }[]).map((c) => c.name));
+    for (const column of QUEUE_COLUMNS) {
+      if (!have.has(column.split(" ")[0])) this.db.exec(`ALTER TABLE owner_queue ADD COLUMN ${column}`);
+    }
   }
 
   /** Records a WhatsApp message ID. Returns false if it was already seen (a duplicate delivery). */
@@ -211,19 +250,70 @@ export class Store {
 
   /** Open queue items, oldest first, with the customer's name and number (for the owner only). */
   openQueue(): QueueRow[] {
+    return this.db.prepare(`${QUEUE_SELECT} WHERE q.status = 'open' ORDER BY q.id`).all() as QueueRow[];
+  }
+
+  queueItem(id: number): QueueRow | undefined {
+    return this.db.prepare(`${QUEUE_SELECT} WHERE q.id = ?`).get(id) as QueueRow | undefined;
+  }
+
+  /** Closes an open item. Returns false if it was already closed. */
+  closeQueueItem(id: number, resolution: Resolution, now: Date): boolean {
+    const result = this.db
+      .prepare("UPDATE owner_queue SET status = 'done', resolution = ?, closed_at = ?, pending_edit = NULL WHERE id = ? AND status = 'open'")
+      .run(resolution, now.toISOString(), id);
+    return result.changes === 1;
+  }
+
+  /** Closes the conversation's open items as superseded (a newer result replaces them). Returns how many. */
+  supersedeOpen(conversationId: number, now: Date): number {
     return this.db
-      .prepare(
-        `SELECT q.*, c.name, c.wa_id FROM owner_queue q JOIN conversations c ON c.id = q.conversation_id
-         WHERE q.status = 'open' ORDER BY q.id`,
-      )
+      .prepare("UPDATE owner_queue SET status = 'done', resolution = 'superseded', closed_at = ?, pending_edit = NULL WHERE conversation_id = ? AND status = 'open'")
+      .run(now.toISOString(), conversationId).changes;
+  }
+
+  setNudgeStatus(id: number, status: NudgeStatus, now: Date): void {
+    this.db.prepare("UPDATE owner_queue SET nudge_status = ?, nudged_at = ? WHERE id = ?").run(status, status === "sent" ? now.toISOString() : null, id);
+  }
+
+  setPendingEdit(id: number, text: string | null): void {
+    this.db.prepare("UPDATE owner_queue SET pending_edit = ? WHERE id = ?").run(text, id);
+  }
+
+  /** Open items the owner hasn't been told about yet (their window was closed, or the nudge failed), oldest first. */
+  waitingNudges(): QueueRow[] {
+    return this.db
+      .prepare(`${QUEUE_SELECT} WHERE q.status = 'open' AND q.nudge_status IN ('needs_owner_template', 'failed') ORDER BY q.id`)
       .all() as QueueRow[];
   }
 
-  /** Deletes conversations with no activity since the cutoff (with their messages, decisions and queue items). */
+  /** When the owner last wrote to the business number (their own 24-hour window). */
+  ownerLastAt(): Date | undefined {
+    const row = this.db.prepare("SELECT value FROM owner_state WHERE key = 'last_owner_message_at'").get() as { value: string } | undefined;
+    return row ? new Date(row.value) : undefined;
+  }
+
+  setOwnerLastAt(at: Date): void {
+    const previous = this.ownerLastAt();
+    if (previous && previous >= at) return;
+    this.db.prepare("INSERT INTO owner_state (key, value) VALUES ('last_owner_message_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(at.toISOString());
+  }
+
+  addOwnerChat(direction: "in" | "out", text: string, at: Date, itemId?: number): void {
+    this.db.prepare("INSERT INTO owner_chat (direction, text, at, item_id) VALUES (?, ?, ?, ?)").run(direction, text, at.toISOString(), itemId ?? null);
+  }
+
+  /** The latest owner chat lines, oldest first. */
+  ownerChat(limit = 10): OwnerChatRow[] {
+    return (this.db.prepare("SELECT * FROM owner_chat ORDER BY id DESC LIMIT ?").all(limit) as OwnerChatRow[]).reverse();
+  }
+
+  /** Deletes conversations with no activity since the cutoff (with their messages, decisions and queue items), and older owner chat. */
   deleteOlderThan(cutoff: Date): number {
     const iso = cutoff.toISOString();
     return this.db.transaction(() => {
       this.db.prepare("DELETE FROM seen_messages WHERE seen_at < ?").run(iso);
+      this.db.prepare("DELETE FROM owner_chat WHERE at < ?").run(iso);
       return this.db.prepare("DELETE FROM conversations WHERE updated_at < ?").run(iso).changes;
     })();
   }

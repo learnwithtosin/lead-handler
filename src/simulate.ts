@@ -1,8 +1,10 @@
-// npm run simulate -- "<message>" [--from=<fake number>] [--name=<name>] [--type=image]
+// npm run simulate -- "<message>" [--from=<number>] [--owner] [--name=<name>] [--type=image]
+// --owner sends as OWNER_WA_NUMBER (for commands like "ok 1"); --from= accepts +234..., 234... or 0... .
 // Posts a correctly signed, Meta-format webhook to the LOCAL server (127.0.0.1:PORT). Never contacts Meta.
 // Then: wait BURST_WAIT_SECONDS and run `npm run queue` (or watch the server's log lines).
 import { config } from "dotenv";
 import { envValue } from "./llm.js";
+import { normalizeNumber } from "./owner.js";
 import { metaPayload, signBody } from "./transport.js";
 
 config({ quiet: true });
@@ -11,11 +13,12 @@ config({ quiet: true });
 const DEFAULT_FROM = "15550001234";
 const DEFAULT_NAME = "Test Customer";
 
-const USAGE = 'Usage: npm run simulate -- "<message>" [--from=<fake number>] [--name=<name>] [--type=image]';
+const USAGE = 'Usage: npm run simulate -- "<message>" [--from=<number>] [--owner] [--name=<name>] [--type=image]';
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const flag = (name: string) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
+  const asOwner = args.includes("--owner");
   const text = args.filter((a) => !a.startsWith("--")).join(" ").trim();
   const type = flag("type") ?? "text";
   if (type === "text" && !text) {
@@ -30,8 +33,16 @@ async function main(): Promise<void> {
     return;
   }
   const port = envValue(process.env, "PORT") ?? "3000";
-  const from = flag("from") ?? DEFAULT_FROM;
-  const body = JSON.stringify(metaPayload([{ from, name: flag("name") ?? DEFAULT_NAME, text, type }]));
+  const owner = envValue(process.env, "OWNER_WA_NUMBER");
+  if (asOwner && !owner) {
+    console.error("--owner needs OWNER_WA_NUMBER in .env (the same value the server uses).");
+    process.exitCode = 1;
+    return;
+  }
+  // Meta sends numbers as digits-only E.164, so the simulator does too.
+  const from = normalizeNumber((asOwner ? owner : flag("from")) ?? DEFAULT_FROM);
+  const name = flag("name") ?? (asOwner ? "Owner" : DEFAULT_NAME);
+  const body = JSON.stringify(metaPayload([{ from, name, text, type }]));
 
   let res: Response;
   try {
@@ -47,6 +58,7 @@ async function main(): Promise<void> {
   }
   console.log(`Server answered ${res.status} ${await res.text()}`);
   if (!res.ok) process.exitCode = 1;
+  else if (asOwner) console.log("Owner messages are handled at once. The reply is in: npm run queue (Recent owner chat)");
   else console.log("It processes the message after BURST_WAIT_SECONDS. Then run: npm run queue");
 }
 

@@ -37,11 +37,14 @@ function main(): void {
     logLine(log, "server", { warning: describeFailure(err).code });
   }
 
+  // Without it, queue items are only visible with npm run queue.
+  if (!settings.ownerNumber) logLine(log, "server", { warning: "owner_not_configured" });
+
   const store = new Store();
   const transport = new MetaCloudAdapter(settings, log);
   let app: LeadApp;
   try {
-    app = new LeadApp({ store, transport, profile, template, burstWaitMs: settings.burstWaitMs, log, sendMode: settings.sendMode, autoSend: settings.autoSend, llm });
+    app = new LeadApp({ store, transport, profile, template, burstWaitMs: settings.burstWaitMs, log, sendMode: settings.sendMode, autoSend: settings.autoSend, llm, ownerNumber: settings.ownerNumber });
   } catch (err) {
     console.error((err as Error).message);
     process.exitCode = 1;
@@ -54,7 +57,7 @@ function main(): void {
 
   const server = createWebhookServer(app, transport, { verifyToken: settings.verifyToken, log });
   server.listen(settings.port, () => {
-    logLine(log, "server", { event: "listening", port: settings.port, send_mode: settings.sendMode, auto_send: String(settings.autoSend), burst_wait_s: settings.burstWaitMs / 1000, resumed });
+    logLine(log, "server", { event: "listening", port: settings.port, send_mode: settings.sendMode, auto_send: String(settings.autoSend), burst_wait_s: settings.burstWaitMs / 1000, owner: settings.ownerNumber ? "configured" : "none", resumed });
   });
 
   const stop = () => {

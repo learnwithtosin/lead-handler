@@ -62,6 +62,38 @@ For each customer, the server waits `BURST_WAIT_SECONDS` (8) after their last me
 - **sends** the draft (dry-run: logs "would send"), only with `AUTO_SEND=true` (default `false`: everything is queued) and only if the draft passed every check, the customer wrote in the last 24 hours, and neither the customer nor the draft touches dates/availability, prices being negotiated or discounts, complaints, opting out, or a promise to check something; or
 - **queues it for you** (`npm run queue`): `HANDOFF` (reply yourself: the AI failed, a photo/voice note, or a send failed), `DRAFT TO APPROVE` (a checked draft that needs you, e.g. about availability), or `NEEDS A TEMPLATE` (the customer's last message is over 24 hours old, so WhatsApp only allows a template).
 
+### Approving from WhatsApp
+
+Set `OWNER_WA_NUMBER` in `.env`. Each new queue item is sent to that number as a short nudge:
+
+```
+#12 Ada · warm · draft to approve (availability)
+Ada: "Are you free on Saturday 14th?"
+Draft: "Hi Ada! Let me check Saturday for you..."
+Reply: ok 12 / edit 12 <new text> / skip 12
+```
+
+Reply from that number (commands from any other number are ignored and logged, and treated as normal customer messages):
+
+- `ok 12`: send the draft to the customer.
+- `edit 12 <text>`: send your text instead. It's checked first (invented prices or dates, "is free", AI phrases...); if a check fails you get the list and nothing is sent.
+- `force 12`: send your last edit for 12 anyway. You're the authority on your prices and dates; the checks are there for AI drafts.
+- `skip 12`: close it without sending.
+- `help`: the list.
+
+Sends still follow `SEND_MODE` (dry-run sends nothing) and the customer's 24-hour window. A newer result for the same customer closes the older item, so you can't approve a stale draft.
+
+WhatsApp's 24-hour rule applies to your chat too: if you haven't messaged the business number in the last 24 hours, nudges wait and go out (up to 5 at a time) the next time you message it, even just "hi". `npm run queue` shows each item's nudge status and the recent owner chat (in dry-run, that's the only place to see the replies).
+
+Test locally:
+
+```bash
+npm run simulate -- --owner "hi"                                         # opens your 24h window
+npm run simulate -- "How much is the mini portrait?" --name="Ada Test"
+npm run simulate -- --owner "ok 1"
+npm run queue
+```
+
 Conversations, messages, decisions and the queue are stored in `data/lead-handler.db` (ignored by git) and deleted after `RETENTION_DAYS` (30) without activity. Logs never contain message text, names or numbers.
 
 ## Files
@@ -73,6 +105,7 @@ Conversations, messages, decisions and the queue are stored in `data/lead-handle
 - `src/eval.ts`: `npm run eval`. Uses a fixed today (2026-11-28) so scores don't change day to day; samples are dated against it.
 - `src/transport.ts`: the only code that knows Meta's format: `MetaCloudAdapter` (signature check, payload parsing, sending or dry-run) and `FakeAdapter` for tests.
 - `src/webhook.ts`: the server: `GET/POST /webhook`, dedupe, bursts, classify, then send or queue.
+- `src/owner.ts`: owner approvals over WhatsApp: nudges, the owner's 24-hour window, and the ok/edit/force/skip/help commands.
 - `src/decide.ts`: when a reply may be sent automatically, the 24-hour rule, and turning stored messages into the chat lines `prepare()` reads.
 - `src/store.ts`: SQLite storage and retention.
 - `src/server.ts`, `src/simulate.ts`, `src/queue.ts`: `npm run server`, `simulate`, `queue`.

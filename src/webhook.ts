@@ -7,6 +7,7 @@ import { timingSafeEqual } from "node:crypto";
 import { classify, prepare, profileField, restoreNames, type Handoff, type Outcome, type Prepared } from "./classify.js";
 import { decide, renderTurns, sinceLastReply, windowOpen, withoutClientName, type Decision } from "./decide.js";
 import { ConfigError, envValue, failureReason, logLine, type Env, type Llm, type Logger } from "./llm.js";
+import { looksLikeCommand, normalizeNumber, OwnerDesk } from "./owner.js";
 import type { Store } from "./store.js";
 import { localToday } from "./timing.js";
 import type { IncomingMessage, SendMode, Transport } from "./transport.js";
@@ -26,6 +27,8 @@ export interface ServerConfig {
   burstWaitMs: number;
   retentionDays: number;
   port: number;
+  /** OWNER_WA_NUMBER as digits-only E.164. Undefined: no nudges and no owner commands. */
+  ownerNumber?: string;
 }
 
 function numberSetting(env: Env, name: string, fallback: number, min: number): number {
@@ -67,7 +70,16 @@ export function loadServerConfig(env: Env = process.env): ServerConfig {
     burstWaitMs: numberSetting(env, "BURST_WAIT_SECONDS", 8, 0) * 1000,
     retentionDays: numberSetting(env, "RETENTION_DAYS", 30, 1),
     port: Math.floor(numberSetting(env, "PORT", 3000, 1)),
+    ownerNumber: ownerSetting(env),
   };
+}
+
+function ownerSetting(env: Env): string | undefined {
+  const raw = envValue(env, "OWNER_WA_NUMBER");
+  if (raw === undefined) return undefined;
+  const number = normalizeNumber(raw);
+  if (number.length < 8 || number.length > 15) throw new ConfigError(`OWNER_WA_NUMBER in .env must be a phone number like +2348031234567 (got "${raw}").`);
+  return number;
 }
 
 // --- App -----------------------------------------------------------------------
@@ -97,6 +109,8 @@ export interface AppDeps {
   llm?: Llm;
   now?: () => Date;
   timers?: Timers;
+  /** OWNER_WA_NUMBER, normalised. Undefined: no nudges and no owner commands. */
+  ownerNumber?: string;
 }
 
 const NON_TEXT: Handoff = {
@@ -112,17 +126,24 @@ export class LeadApp {
   private readonly now: () => Date;
   private readonly timers: Timers;
   private readonly businessName: string;
+  private readonly owner: OwnerDesk;
+  /** The owner's messages, handled one at a time and in order. */
+  private ownerRun: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: AppDeps) {
     this.now = deps.now ?? (() => new Date());
     this.timers = deps.timers ?? realTimers;
+    this.owner = new OwnerDesk({ ...deps, ownerNumber: deps.ownerNumber && normalizeNumber(deps.ownerNumber), now: this.now });
     const name = profileField(deps.profile, "Business name");
     if (!name) throw new ConfigError('The profile needs a "Business name" line.');
     this.businessName = name;
     prepare("", deps.profile, deps.template); // fail at startup, not per message, if the profile is missing a field
   }
 
-  /** Stores new messages (dropping duplicates by message ID) and restarts each customer's burst timer. */
+  /**
+   * Stores new messages (dropping duplicates by message ID) and restarts each customer's burst timer.
+   * The owner's messages are commands: handled at once, never stored as a customer conversation or sent to the AI.
+   */
   receive(messages: IncomingMessage[]): void {
     const { store, log } = this.deps;
     for (const m of messages) {
@@ -131,6 +152,14 @@ export class LeadApp {
         logLine(log, "message", { result: "duplicate" });
         continue;
       }
+      if (this.owner.isOwner(m.from)) {
+        this.ownerRun = this.ownerRun
+          .then(() => this.owner.handle(m))
+          .catch((err) => logLine(log, "owner_cmd", { result: "error", reason: failureReason(err) }));
+        continue;
+      }
+      // Commands only count from OWNER_WA_NUMBER. A customer's "ok 2" is an ordinary message (it may be a real reply).
+      if (m.kind === "text" && m.text && looksLikeCommand(m.text)) logLine(log, "owner_cmd", { result: "ignored_not_owner" });
       const conv = store.upsertConversation(m.from, m.name, now);
       store.addMessage(conv, { role: "customer", kind: m.kind, type: m.type, text: m.text, at: m.at, waMessageId: m.id });
       logLine(log, "message", { conv, kind: m.kind, type: m.type, result: "stored" });
@@ -170,6 +199,7 @@ export class LeadApp {
   /** Resolves once every started run has finished (bursts still waiting aren't started). */
   async idle(): Promise<void> {
     while (this.running.size) await Promise.all(this.running.values());
+    await this.ownerRun;
   }
 
   /** After a restart: schedules conversations with unprocessed messages. Returns how many. */
@@ -237,6 +267,9 @@ export class LeadApp {
     const result = decision.result && !hasName ? { ...decision.result, draft_reply: withoutClientName(decision.result.draft_reply) } : decision.result;
     const draft = result && prepared ? restoreNames(result, prepared) : undefined;
     const meta = { bucket: decision.result?.bucket, objection: decision.result?.objection };
+    // This result replaces anything still open for the conversation, so a stale draft can't be approved.
+    const superseded = store.supersedeOpen(conv, this.now());
+    if (superseded) logLine(log, "queue", { conv, superseded });
 
     if (decision.action === "send" && draft) {
       try {
@@ -254,13 +287,14 @@ export class LeadApp {
     if (decision.action !== "queue") return;
     const now = this.now();
     const decisionId = store.addDecision(conv, { action: "queued", kind: decision.kind, code: decision.code, ...meta }, now);
-    store.addQueueItem(
+    const itemId = store.addQueueItem(
       conv,
       decisionId,
       { kind: decision.kind, code: decision.code, reason: decision.reason, bucket: meta.bucket, nextStep: decision.result?.next_step, draft, flags: decision.flags },
       now,
     );
-    logLine(log, "decision", { conv, action: "queued", kind: decision.kind, code: decision.code, bucket: meta.bucket });
+    logLine(log, "decision", { conv, action: "queued", kind: decision.kind, code: decision.code, bucket: meta.bucket, item: itemId });
+    await this.owner.nudge(itemId);
   }
 }
 

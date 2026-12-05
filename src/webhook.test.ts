@@ -446,6 +446,7 @@ test("server config: defaults, required secrets, live needs Meta credentials", (
     burstWaitMs: 8_000,
     retentionDays: 30,
     port: 3000,
+    ownerNumber: undefined,
   });
   assert.throws(() => loadServerConfig({}), /WA_VERIFY_TOKEN and WA_APP_SECRET/);
   assert.throws(() => loadServerConfig({ ...base, SEND_MODE: "live" }), /WA_ACCESS_TOKEN/);

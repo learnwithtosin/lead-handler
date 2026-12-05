@@ -69,6 +69,27 @@ Handoff codes: `missing_key`, `config`, `daily_limit`, `call_limit`, `timeout`, 
 - **TODO (WhatsApp Coexistence)**: when the owner also replies from the WhatsApp Business app, store those replies from `smb_message_echoes` webhooks as business turns, so the history the AI sees is complete. Today only customer messages and the server's own replies are stored.
 - `npm run queue` prints open queue items for the owner (with name and number). `npm run simulate -- "<message>" [--from=] [--name=] [--type=image]` posts a signed Meta-format payload to `127.0.0.1:PORT`.
 
+## Owner approvals over WhatsApp (Stage 4)
+
+`src/owner.ts`. Owner: `OWNER_WA_NUMBER`. Numbers are compared as digits-only E.164 (`+234 803...`, `234803...`, `0803...` and `234(0)803...` all match; a leading 0 means Nigeria, `DEFAULT_COUNTRY_CODE`). Unset: no nudges (items marked `not_configured`), no commands, a `server warning=owner_not_configured` line.
+
+- **Routing**: a message from the owner is never stored as a customer conversation or sent to the AI; it's handled at once (no burst wait), after dedupe. A message from anyone else that looks like a command is logged `owner_cmd result=ignored_not_owner` and handled as a normal customer message.
+- **Nudge**: for each new queue item: `#N <first name> · <bucket> · <kind> (<code>)`, the customer's last message (one line, max 150 characters), then the draft and `Reply: ok N / edit N <new text> / skip N`. No draft: "reply to <name> yourself, or edit N <text>". `needs_template`: "use a template in WhatsApp Manager, then skip N". No WhatsApp name: `+<number>`.
+- **Supersede**: any new result for a conversation (queued or sent) closes its older open items as `superseded`.
+- **Owner window**: the owner's last message time is kept in `owner_state`. Under 24 hours: the nudge is sent. Otherwise it isn't; the item's `nudge_status` is `needs_owner_template` and it's logged. When the owner next writes, waiting nudges (and failed ones) are sent, oldest first, at most 5, then "…and N more".
+- **Commands** (owner only, any case, `#N` works):
+  - `ok N`: send the draft as is, then close (`sent`). No draft: asks for `edit`. A draft that failed the guard: lists the failures and offers `force N`.
+  - `edit N <text>`: `checkDraft()` against the profile and the conversation. Fails: reply with the failures and "Send anyway: force N"; nothing sent; the text is kept as `pending_edit`. Passes: send, close (`edited`).
+  - `force N`: send the `pending_edit`, close (`edited`).
+  - `skip N`: close (`skipped`) without sending.
+  - `help`: the list. Anything else: a hint. Unknown item: "No open item #N". Closed: "#N is already closed (<resolution>)".
+  - Sending obeys `SEND_MODE` and the customer's 24-hour window (closed: not sent, item stays open). A failed send keeps the item open. A sent reply is stored as a business turn and a `sent` decision with code `owner_sent` / `owner_edited`.
+- **Storage**: `owner_queue` gains `nudge_status`, `nudged_at`, `resolution`, `closed_at`, `pending_edit` (added to existing databases on startup). `owner_state` (owner's last message time). `owner_chat` (both directions, shown by `npm run queue`; deleted after `RETENTION_DAYS`).
+- **Logs**: `nudge item=N result=sent|needs_owner_template|failed|not_configured`, `owner_cmd cmd=<cmd> item=N result=<code>`. No text, names or numbers.
+- **Simulator**: `npm run simulate -- --owner "ok 1"` sends as `OWNER_WA_NUMBER`; `--from=` accepts any of the number formats.
+- **TODO (utility template)**: send nudges with an approved WhatsApp utility template when the owner's window is closed, so they don't have to message the business number every day.
+- **TODO (backup channel)**: a separate Telegram bot for owner nudges and commands, as a backup to WhatsApp. Not the existing Telegram setup.
+
 ## Eval
 
 `npm run eval [-- <prompt.md> [<profile.md>]]` runs every `samples/*.txt`, compares the bucket with the sample's `EXPECTED: <bucket>` first line, and prints a table (file, expected, got, ✅/❌, guard flags), the score (e.g. "9/10"), then each sample's reason, flags and draft. It waits 2 seconds between model calls and uses a fixed today (2026-11-28, or `--today=`).
@@ -78,4 +99,4 @@ If `.env` or `GEMINI_API_KEY` is missing, hand off with: "Copy .env.example to .
 
 ## Not in v1
 
-HubSpot, Telegram, batch runs. Owner nudges for the queue (WhatsApp/Telegram) come in Stage 4.
+HubSpot, Telegram, batch runs. Owner nudges over WhatsApp are Stage 4 (above); a Telegram backup is a TODO.
