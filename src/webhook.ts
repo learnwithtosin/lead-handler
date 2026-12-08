@@ -284,7 +284,15 @@ export class LeadApp {
         await this.owner.fyi(conversation, topic, decision.result.question_type, draft);
         return;
       } catch (err) {
-        decision = { action: "queue", kind: "handoff", code: "send_failed", reason: "Sending the reply failed. Please send it yourself.", result: decision.result, flags: [] };
+        decision = {
+          action: "queue",
+          kind: "handoff",
+          code: "send_failed",
+          reason: "Sending the reply failed. Please send it yourself.",
+          result: decision.result,
+          flags: [],
+          skip: "handoff:send_failed",
+        };
         logLine(log, "wa_send", { conv, result: "fail", reason: failureReason(err) });
       }
     }
@@ -297,7 +305,9 @@ export class LeadApp {
       { kind: decision.kind, code: decision.code, reason: decision.reason, bucket: meta.bucket, nextStep: decision.result?.next_step, draft, flags: decision.flags },
       now,
     );
-    logLine(log, "decision", { conv, action: "queued", kind: decision.kind, code: decision.code, bucket: meta.bucket, item: itemId });
+    // auto_skip: why AUTO_REPLY=simple didn't answer it by itself (codes only).
+    const autoSkip = (this.deps.autoReply ?? "simple") === "simple" ? decision.skip : undefined;
+    logLine(log, "decision", { conv, action: "queued", kind: decision.kind, code: decision.code, bucket: meta.bucket, item: itemId, auto_skip: autoSkip });
     await this.owner.afterDecision(itemId, superseded);
   }
 }

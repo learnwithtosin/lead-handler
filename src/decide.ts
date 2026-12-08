@@ -98,8 +98,23 @@ const RULES: Rule[] = [
 ];
 
 /** Why a ready draft can't be sent automatically (empty: it only answers with profile facts). */
-export function autoSendBlockers(customerText: string, result: Classification): { code: string; reason: string }[] {
-  return RULES.filter((r) => r.customer?.test(customerText) || r.draft?.test(result.draft_reply) || r.result?.(result)).map(({ code, reason }) => ({ code, reason }));
+export function autoSendBlockers(customerText: string, result: Classification): Blocker[] {
+  return RULES.filter((r) => r.customer?.test(customerText) || r.draft?.test(result.draft_reply) || r.result?.(result)).map(({ code, reason }) => ({
+    code,
+    reason,
+    skip: `rule:${code}`,
+  }));
+}
+
+/**
+ * code: the owner-queue code. skip: the code-only reason it wasn't auto-replied, for logs and eval
+ * ("rule:<code>" from the code rules above, "type:<code>" from the AI's question type, "not_simple", "low_confidence",
+ * "not_in_profile").
+ */
+export interface Blocker {
+  code: string;
+  reason: string;
+  skip: string;
 }
 
 /** AUTO_REPLY: "simple" (default) answers simple fact questions by itself; "off" sends everything to the owner. */
@@ -109,7 +124,7 @@ export type AutoReply = "simple" | "off";
 export const SIMPLE_TYPES: QuestionType[] = ["price", "included", "location", "booking", "payment", "turnaround", "portfolio"];
 
 /** Question types that always need the owner, by the AI's reading (the regex RULES above catch them in code too). */
-const OWNER_TYPES: Partial<Record<QuestionType, { code: string; reason: string }>> = {
+const OWNER_TYPES: Partial<Record<QuestionType, Omit<Blocker, "skip">>> = {
   availability: { code: "availability", reason: "It's about dates or availability, which only the owner can confirm." },
   negotiation: { code: "negotiation", reason: "It's about price negotiation, discounts or payment plans." },
   complaint: { code: "complaint", reason: "The customer sounds unhappy or is complaining." },
@@ -122,18 +137,18 @@ const OWNER_TYPES: Partial<Record<QuestionType, { code: string; reason: string }
  * Checks the AI's question_type, simple and confidence, and that every fact in the draft is in the profile alone
  * (the guard also accepts facts from the conversation; an auto-reply may not).
  */
-export function simpleBlockers(result: Classification, profile: string): { code: string; reason: string }[] {
-  const out: { code: string; reason: string }[] = [];
+export function simpleBlockers(result: Classification, profile: string): Blocker[] {
+  const out: Blocker[] = [];
   const ownerType = OWNER_TYPES[result.question_type];
-  if (ownerType) out.push(ownerType);
+  if (ownerType) out.push({ ...ownerType, skip: `type:${ownerType.code}` });
   else if (!SIMPLE_TYPES.includes(result.question_type)) {
-    out.push({ code: "not_simple", reason: "It isn't a simple question about prices, packages, location, booking, payment, delivery time or the portfolio." });
+    out.push({ code: "not_simple", reason: "It isn't a simple question about prices, packages, location, booking, payment, delivery time or the portfolio.", skip: "not_simple" });
   } else if (!result.simple) {
-    out.push({ code: "not_simple", reason: "The AI wasn't sure the profile fully answers it." });
+    out.push({ code: "not_simple", reason: "The AI wasn't sure the profile fully answers it.", skip: "not_simple" });
   }
-  if (result.confidence !== "high") out.push({ code: "low_confidence", reason: "The AI wasn't confident about this one." });
+  if (result.confidence !== "high") out.push({ code: "low_confidence", reason: "The AI wasn't confident about this one.", skip: "low_confidence" });
   if (findIssues(result.draft_reply, { profile, conversation: "" }).length) {
-    out.push({ code: "not_in_profile", reason: "The reply uses details that aren't in the profile." });
+    out.push({ code: "not_in_profile", reason: "The reply uses details that aren't in the profile.", skip: "not_in_profile" });
   }
   return out;
 }
@@ -144,9 +159,13 @@ export interface DecideOptions {
   profile: string;
 }
 
+/**
+ * skip (queue only): why it wasn't auto-replied, codes only, for the log and eval: a Blocker skip, "guard" (the draft
+ * failed the checks), "handoff:<code>" (the AI failed, a photo...), "window_closed", or "auto_reply_off".
+ */
 export type Decision =
   | { action: "send"; result: Classification }
-  | { action: "queue"; kind: QueueKind; code: string; reason: string; result?: Classification; flags: string[] };
+  | { action: "queue"; kind: QueueKind; code: string; reason: string; result?: Classification; flags: string[]; skip: string };
 
 /**
  * send only if: AUTO_REPLY=simple, the outcome is ready (so no guard flags), nothing in autoSendBlockers or
@@ -155,15 +174,16 @@ export type Decision =
 export function decide(outcome: Outcome, customerText: string, open: boolean, options: DecideOptions): Decision {
   let decision: Decision;
   if (outcome.status === "handoff") {
-    decision = { action: "queue", kind: "handoff", code: outcome.code, reason: outcome.reason, result: outcome.result, flags: outcome.flags };
+    const skip = outcome.code === "guard_failed" ? "guard" : `handoff:${outcome.code}`;
+    decision = { action: "queue", kind: "handoff", code: outcome.code, reason: outcome.reason, result: outcome.result, flags: outcome.flags, skip };
   } else {
     const found = [...autoSendBlockers(customerText, outcome.result), ...simpleBlockers(outcome.result, options.profile)];
     const blockers = found.filter((b, i) => found.findIndex((c) => c.code === b.code) === i);
     if (!blockers.length && options.autoReply === "off") {
-      blockers.push({ code: "auto_reply_off", reason: "This is a simple question, but AUTO_REPLY is off. Approve and send it yourself." });
+      blockers.push({ code: "auto_reply_off", reason: "This is a simple question, but AUTO_REPLY is off. Approve and send it yourself.", skip: "auto_reply_off" });
     }
     decision = blockers.length
-      ? { action: "queue", kind: "draft", code: blockers[0].code, reason: blockers.map((b) => b.reason).join(" "), result: outcome.result, flags: [] }
+      ? { action: "queue", kind: "draft", code: blockers[0].code, reason: blockers.map((b) => b.reason).join(" "), result: outcome.result, flags: [], skip: blockers[0].skip }
       : { action: "send", result: outcome.result };
   }
   if (open) return decision;
@@ -177,5 +197,7 @@ export function decide(outcome: Outcome, customerText: string, open: boolean, op
     reason: `The customer's last message is over 24 hours old, so WhatsApp only allows a template message. ${reason}`,
     result: decision.result,
     flags,
+    // The window was the deciding reason only if nothing else had stopped it.
+    skip: decision.action === "queue" ? decision.skip : "window_closed",
   };
 }

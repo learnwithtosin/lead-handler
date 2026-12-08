@@ -297,6 +297,38 @@ test("a guard failure blocks the auto-reply; so does a fact that's only in the c
   assert.equal(echo.store.openQueue()[0].code, "not_in_profile");
 });
 
+test("auto_skip: a message not auto-replied logs why, as a code only", async () => {
+  const cases: [string, string[], string][] = [
+    ["Hmm, what would you suggest?", [answer(PRICE_DRAFT, { ...SIMPLE, simple: false })], "not_simple"],
+    ["Hmm, what would you suggest?", [answer(PRICE_DRAFT, { ...SIMPLE, confidence: "low" })], "low_confidence"],
+    ["How much is the mini portrait?", [BAD_ANSWER, BAD_ANSWER], "guard"],
+    ["Are you free on Saturday 14th?", [SIMPLE_ANSWER], "rule:availability"],
+    ["Can you give me a discount?", [SIMPLE_ANSWER], "rule:negotiation"],
+    ["I'm not happy, the photos came late", [SIMPLE_ANSWER], "rule:complaint"],
+    ["Can you do it with my dog in a canoe?", [answer(PRICE_DRAFT, { ...SIMPLE, question_type: "custom" })], "type:custom"],
+    ["My budget is ₦50,000. How much?", [answer("Hi Client 1! The Mini Portrait is ₦60,000, above your ₦50,000.", SIMPLE)], "not_in_profile"],
+  ];
+  for (const [text, answers, skip] of cases) {
+    const s = setup({ answers });
+    await s.customer(text);
+    const line = s.logs.find((l) => / decision conv=1 action=queued /.test(l)) ?? "";
+    assert.match(line, new RegExp(` auto_skip=${skip}( |$)`), text);
+    assert.doesNotMatch(line, /Saturday|discount|happy|canoe|50,000|Ada/, text);
+  }
+  const photo = setup();
+  await photo.customer("", { type: "image" });
+  assert.ok(photo.logs.some((l) => / auto_skip=handoff:non_text$/.test(l)));
+  const late = setup({ answers: [SIMPLE_ANSWER] });
+  late.receive([{ from: CUSTOMER, name: NAME, text: "How much is the mini portrait?", at: START }]);
+  late.setNow(new Date(START.getTime() + 25 * HOUR));
+  await late.flush();
+  assert.ok(late.logs.some((l) => / code=ready .* auto_skip=window_closed$/.test(l)));
+  // AUTO_REPLY=off: nothing is auto-replied by design, so there's no skip reason to log.
+  const off = setup({ answers: [SIMPLE_ANSWER], autoReply: "off" });
+  await off.customer("How much is the mini portrait?");
+  assert.ok(!off.logs.some((l) => /auto_skip=/.test(l)));
+});
+
 // --- Commands from someone else, and no owner -----------------------------------------------
 
 test("commands from a non-owner number are ignored and logged, and handled as a normal customer message", async () => {

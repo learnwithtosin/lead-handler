@@ -3,11 +3,12 @@
 // Compare prompts with: npm run eval -- prompts/classify-v4.md
 // "Today" is fixed (EVAL_TODAY) so results don't change with the day you run it; samples are dated against it.
 // Model-call log lines go to stderr; redirect stdout (> eval-v6.txt) to keep just the report.
-// The "question" column shows the AI's question_type, with "auto" if AUTO_REPLY=simple would answer it by itself.
+// question / simple / conf: the AI's question_type, simple and confidence. auto: "yes" if AUTO_REPLY=simple would answer
+// it by itself (the 24h window aside), else the skip code the live server logs (auto_skip=...), from the same decide().
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { BUCKETS, classify, DEFAULT_PROMPT, load, restoreNames } from "./classify.js";
-import { autoSendBlockers, simpleBlockers } from "./decide.js";
+import { decide } from "./decide.js";
 import { registerCheck } from "./guard.js";
 import { isoDate, parseToday, takeTodayFlag } from "./timing.js";
 
@@ -30,8 +31,12 @@ interface Row {
   /** Two-way language check: "pidgin: ok/MISSING", "english: ok/PIDGIN LEAK", or "-" with no draft. */
   register: string;
   registerWords: string[];
-  /** The AI's question_type, plus " auto" if AUTO_REPLY=simple would send it by itself (the 24h window aside). */
+  /** The AI's question_type, simple and confidence ("-" with no answer). */
   question: string;
+  simple: string;
+  conf: string;
+  /** "yes" if AUTO_REPLY=simple would send it by itself (the 24h window aside), else the auto_skip code. */
+  auto: string;
   reason?: string;
   draft?: string;
 }
@@ -42,11 +47,18 @@ function printTable(rows: Row[]): void {
   const cols = ["file", "expected", "got", "status"] as const;
   const w = (key: (typeof cols)[number]) => Math.max(key.length, ...rows.map((r) => r[key].length));
   const count = (list: string[]) => (list.length ? String(list.length) : "-");
-  const qw = Math.max("question".length, ...rows.map((r) => r.question.length));
-  const line = (r: Pick<Row, (typeof cols)[number]>, mark: string, flags: string, register: string, question: string) =>
-    `${r.file.padEnd(w("file"))}  ${r.expected.padEnd(w("expected"))}  ${r.got.padEnd(w("got"))}  ${mark}  ${r.status.padEnd(w("status"))}  ${flags.padEnd(11)}  ${question.padEnd(qw)}  ${register}`;
-  console.log(line({ file: "file", expected: "expected", got: "got", status: "status" }, "  ", "guard flags", "register", "question"));
-  for (const r of rows) console.log(line(r, r.ok ? "✅" : "❌", count(r.flags), r.register, r.question));
+  const extra = ["question", "simple", "conf", "auto"] as const;
+  const ew = (key: (typeof extra)[number]) => Math.max(key.length, ...rows.map((r) => r[key].length));
+  type Cells = Pick<Row, (typeof cols)[number] | (typeof extra)[number]>;
+  const line = (r: Cells, mark: string, flags: string, register: string) =>
+    [
+      `${r.file.padEnd(w("file"))}  ${r.expected.padEnd(w("expected"))}  ${r.got.padEnd(w("got"))}  ${mark}  ${r.status.padEnd(w("status"))}  ${flags.padEnd(11)}`,
+      ...extra.map((k) => r[k].padEnd(ew(k))),
+      register,
+    ].join("  ");
+  const header = { file: "file", expected: "expected", got: "got", status: "status", question: "question", simple: "simple", conf: "conf", auto: "auto" };
+  console.log(line(header, "  ", "guard flags", "register"));
+  for (const r of rows) console.log(line(r, r.ok ? "✅" : "❌", count(r.flags), r.register));
 }
 
 async function main(): Promise<void> {
@@ -86,8 +98,7 @@ async function main(): Promise<void> {
     const lines = prepared.scrubbed.text.split("\n");
     const lastBusiness = lines.map((l) => / - Business: /.test(l)).lastIndexOf(true);
     const burst = lines.slice(lastBusiness + 1).filter((l) => / - Client \d+: /.test(l)).join("\n");
-    const auto = outcome.status === "ready" && !autoSendBlockers(burst, outcome.result).length && !simpleBlockers(outcome.result, profile).length;
-    const question = result ? `${result.question_type}${auto ? " auto" : ""}` : "-";
+    const decision = decide(outcome, burst, true, { autoReply: "simple", profile });
     rows.push({
       file,
       expected,
@@ -97,7 +108,10 @@ async function main(): Promise<void> {
       flags: outcome.status === "handoff" ? outcome.flags : [],
       register: register.label,
       registerWords: register.words,
-      question,
+      question: result?.question_type ?? "-",
+      simple: result ? String(result.simple) : "-",
+      conf: result?.confidence ?? "-",
+      auto: decision.action === "send" ? "yes" : decision.skip,
       reason: outcome.status === "handoff" ? `${outcome.reason}${result ? ` AI's reason: ${result.reason}` : ""}` : result?.reason,
       draft,
     });
@@ -111,7 +125,7 @@ async function main(): Promise<void> {
   printTable(rows);
   const score = rows.filter((r) => r.ok).length;
   const ready = rows.filter((r) => r.status === "ready").length;
-  const auto = rows.filter((r) => r.question.endsWith(" auto")).length;
+  const auto = rows.filter((r) => r.auto === "yes").length;
   console.log(`\nScore: ${score}/${files.length} buckets right; ${ready}/${files.length} drafts ready (passed all checks); ${auto} would be auto-replied\n`);
 
   for (const r of rows) {

@@ -366,7 +366,7 @@ test("24h rule applies to handoffs too", () => {
   const handoff = { status: "handoff" as const, code: "busy", reason: "Busy.", flags: [] };
   assert.deepEqual(
     [decide(handoff, "", true, { autoReply: "simple", profile }).action, decide(handoff, "", false, { autoReply: "simple", profile })],
-    ["queue", { action: "queue", kind: "needs_template", code: "busy", reason: "The customer's last message is over 24 hours old, so WhatsApp only allows a template message. Busy.", result: undefined, flags: [] }],
+    ["queue", { action: "queue", kind: "needs_template", code: "busy", reason: "The customer's last message is over 24 hours old, so WhatsApp only allows a template message. Busy.", result: undefined, flags: [], skip: "handoff:busy" }],
   );
 });
 
@@ -421,7 +421,7 @@ test("no message text, names or numbers in any log line", async () => {
   for (const secret of ["Ada", "Fakeson", CUSTOMER, "0803", "123 4567", "example.com", "Mini Portrait", "₦", "Saturday", "How much", "Client"]) {
     assert.ok(!all.includes(secret), `log contains "${secret}"`);
   }
-  for (const line of s.logs) assert.match(line, /^\S+Z [a-z_]+( [a-z_]+=[\w.-]+)*$/, line);
+  for (const line of s.logs) assert.match(line, /^\S+Z [a-z_]+( [a-z_]+=[\w.:-]+)*$/, line);
   assert.ok(s.logs.some((l) => / wa_send mode=dry-run kind=text to=[0-9a-f]{12} length=\d+ result=would_send$/.test(l)));
   assert.ok(all.includes(`to=${hashId(CUSTOMER, s.transport.appSecret)}`));
 });
