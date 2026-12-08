@@ -64,33 +64,32 @@ For each customer, the server waits `BURST_WAIT_SECONDS` (8) after their last me
 
 ### Approving from WhatsApp
 
-Set `OWNER_WA_NUMBER` in `.env`. Each new queue item is sent to that number as a short nudge:
+Set `OWNER_WA_NUMBER` in `.env`. You get one customer at a time, in plain words with buttons:
 
 ```
-#12 Ada · warm · draft to approve (availability)
-Ada: "Are you free on Saturday 14th?"
-Draft: "Hi Ada! Let me check Saturday for you..."
-Reply: ok 12 / edit 12 <new text> / skip 12
+New message from Ada 👋
+"Are you free on Saturday 14th?"
+Suggested reply:
+"Hi Ada! Let me check Saturday for you…"
+[Send] [Change it] [Ignore]
 ```
 
-Reply from that number (commands from any other number are ignored and logged, and treated as normal customer messages):
+- **Send**: the suggested reply goes to Ada. You get "Sent to Ada ✅" (in test mode: "Test mode: this would have gone to Ada ✅").
+- **Change it** (or **Reply** when there's no suggestion): you're asked "Type the reply you want to send to Ada." and your next message is the reply. If it says something that doesn't match your profile (a price, a date, "is free"), you get a plain warning, e.g. "Heads up: your reply says ₦70,000 but your price list says ₦60,000.", with **[Send anyway] [Change it]**. You're the authority on your prices and dates; nothing is sent until you choose.
+- **Ignore**: "Okay, ignored. Ada won't get a reply from me."
+- No buttons? Type 1, 2 or 3 for the first, second or third button. "help" explains this in two lines.
 
-- `ok 12`: send the draft to the customer.
-- `edit 12 <text>`: send your text instead. It's checked first (invented prices or dates, "is free", AI phrases...); if a check fails you get the list and nothing is sent.
-- `force 12`: send your last edit for 12 anyway. You're the authority on your prices and dates; the checks are there for AI drafts.
-- `skip 12`: close it without sending.
-- `help`: the list.
+When you're done with one, the next waiting customer is sent (oldest first). Tapping an old button for a customer that's finished says "That one's already done ✅". If a customer writes again before you've answered, you get their newest message instead. Only `OWNER_WA_NUMBER` can do any of this: buttons and commands from other numbers are ignored and logged, and treated as normal customer messages.
 
-Sends still follow `SEND_MODE` (dry-run sends nothing) and the customer's 24-hour window. A newer result for the same customer closes the older item, so you can't approve a stale draft.
-
-WhatsApp's 24-hour rule applies to your chat too: if you haven't messaged the business number in the last 24 hours, nudges wait and go out (up to 5 at a time) the next time you message it, even just "hi". `npm run queue` shows each item's nudge status and the recent owner chat (in dry-run, that's the only place to see the replies).
+Sends still follow `SEND_MODE` (dry-run sends nothing) and the customer's 24-hour window. WhatsApp's 24-hour rule applies to your chat too: if you haven't messaged the business number in the last 24 hours, the next customer waits until you message it (even just "hi"). `npm run queue` shows where each customer is and the recent owner chat (in dry-run, the only place to see it).
 
 Test locally:
 
 ```bash
 npm run simulate -- --owner "hi"                                         # opens your 24h window
 npm run simulate -- "How much is the mini portrait?" --name="Ada Test"
-npm run simulate -- --owner "ok 1"
+npm run simulate -- --owner --button=send                                # or change / ignore / reply / force (Send anyway)
+npm run simulate -- --owner "Hi Ada! It's ₦60,000."                      # after change: your reply
 npm run queue
 ```
 
@@ -105,7 +104,7 @@ Conversations, messages, decisions and the queue are stored in `data/lead-handle
 - `src/eval.ts`: `npm run eval`. Uses a fixed today (2026-11-28) so scores don't change day to day; samples are dated against it.
 - `src/transport.ts`: the only code that knows Meta's format: `MetaCloudAdapter` (signature check, payload parsing, sending or dry-run) and `FakeAdapter` for tests.
 - `src/webhook.ts`: the server: `GET/POST /webhook`, dedupe, bursts, classify, then send or queue.
-- `src/owner.ts`: owner approvals over WhatsApp: nudges, the owner's 24-hour window, and the ok/edit/force/skip/help commands.
+- `src/owner.ts`: owner approvals over WhatsApp: one customer at a time with reply buttons, plain-words warnings, the owner's 24-hour window, and hidden typed shortcuts.
 - `src/decide.ts`: when a reply may be sent automatically, the 24-hour rule, and turning stored messages into the chat lines `prepare()` reads.
 - `src/store.ts`: SQLite storage and retention.
 - `src/server.ts`, `src/simulate.ts`, `src/queue.ts`: `npm run server`, `simulate`, `queue`.

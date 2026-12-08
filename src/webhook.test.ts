@@ -410,7 +410,7 @@ test("no message text, names or numbers in any log line", async () => {
     assert.ok(!all.includes(secret), `log contains "${secret}"`);
   }
   for (const line of s.logs) assert.match(line, /^\S+Z [a-z_]+( [a-z_]+=[\w.-]+)*$/, line);
-  assert.ok(s.logs.some((l) => / wa_send mode=dry-run to=[0-9a-f]{12} length=\d+ result=would_send$/.test(l)));
+  assert.ok(s.logs.some((l) => / wa_send mode=dry-run kind=text to=[0-9a-f]{12} length=\d+ result=would_send$/.test(l)));
   assert.ok(all.includes(`to=${hashId(CUSTOMER, s.transport.appSecret)}`));
 });
 

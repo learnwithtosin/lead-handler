@@ -15,9 +15,22 @@ export interface IncomingMessage {
   /** Only text is handled for now; images, voice notes, stickers... are "non_text" (handed to the owner). */
   kind: "text" | "non_text";
   text?: string;
-  /** Meta's message type ("text", "image", "audio"...). Safe to log. */
+  /** Meta's message type ("text", "image", "audio", "interactive"...). Safe to log. */
   type: string;
+  /** A tap on one of our reply buttons (only the owner gets buttons). kind is "non_text". */
+  button?: { id: string; title: string };
 }
+
+/** A WhatsApp reply button. id comes back when it's tapped (max 256 chars); title is shown (max 20 chars). */
+export interface Button {
+  id: string;
+  title: string;
+}
+
+/** WhatsApp limits for interactive "button" messages. */
+export const MAX_BUTTONS = 3;
+export const MAX_BUTTON_TITLE = 20;
+export const MAX_BODY = 1024;
 
 export interface Transport {
   /** Checks X-Hub-Signature-256 against the raw request body. */
@@ -25,6 +38,16 @@ export interface Transport {
   /** Customer messages in a webhook body. Status updates (sent, delivered, read) are ignored. */
   parseIncoming(body: unknown): IncomingMessage[];
   sendText(to: string, text: string): Promise<void>;
+  /** A message with up to 3 reply buttons (Cloud API interactive "button"). */
+  sendButtons(to: string, body: string, buttons: Button[]): Promise<void>;
+}
+
+function checkButtons(body: string, buttons: Button[]): void {
+  if (!buttons.length || buttons.length > MAX_BUTTONS) throw new Error(`A button message needs 1 to ${MAX_BUTTONS} buttons.`);
+  if (body.length > MAX_BODY) throw new Error(`A button message body is limited to ${MAX_BODY} characters.`);
+  for (const b of buttons) {
+    if (!b.title || b.title.length > MAX_BUTTON_TITLE || !b.id || b.id.length > 256) throw new Error("Button title must be 1-20 characters, id 1-256.");
+  }
 }
 
 export type SendMode = "dry-run" | "live";
@@ -64,6 +87,9 @@ export function parseMetaPayload(body: unknown): IncomingMessage[] {
         if (typeof m?.id !== "string" || typeof m?.from !== "string") continue;
         const seconds = Number(m.timestamp);
         const text = m.type === "text" && typeof m.text?.body === "string" && m.text.body.trim() ? m.text.body : undefined;
+        const reply = m.type === "interactive" && m.interactive?.type === "button_reply" ? m.interactive.button_reply : undefined;
+        const button =
+          typeof reply?.id === "string" && reply.id.length <= 256 ? { id: reply.id, title: typeof reply.title === "string" ? reply.title : "" } : undefined;
         out.push({
           id: m.id,
           from: m.from,
@@ -72,6 +98,7 @@ export function parseMetaPayload(body: unknown): IncomingMessage[] {
           kind: text ? "text" : "non_text",
           text,
           type: typeof m.type === "string" && /^[a-z_]{1,20}$/.test(m.type) ? m.type : "unknown",
+          ...(button ? { button } : {}),
         });
       }
       // value.statuses (sent/delivered/read receipts) are ignored for now.
@@ -84,8 +111,10 @@ export interface FakeMessage {
   from: string;
   name?: string;
   text?: string;
-  /** "text" (default) or e.g. "image" for a non-text message. */
+  /** "text" (default) or e.g. "image" for a non-text message. Ignored when button is set. */
   type?: string;
+  /** A reply-button tap (type "interactive"). */
+  button?: Button;
   id?: string;
   at?: Date;
 }
@@ -105,13 +134,19 @@ export function metaPayload(messages: FakeMessage[], phoneNumberId = "0000000000
               metadata: { display_phone_number: "15550000000", phone_number_id: phoneNumberId },
               contacts: messages.map((m) => ({ profile: { name: m.name ?? "" }, wa_id: m.from })),
               messages: messages.map((m) => {
-                const type = m.type ?? "text";
+                const type = m.button ? "interactive" : (m.type ?? "text");
+                const content =
+                  type === "interactive"
+                    ? { interactive: { type: "button_reply", button_reply: { id: m.button?.id ?? "", title: m.button?.title ?? "" } } }
+                    : type === "text"
+                      ? { text: { body: m.text ?? "" } }
+                      : { [type]: { id: "fake-media-id" } };
                 return {
                   from: m.from,
                   id: m.id ?? `wamid.FAKE${randomUUID().replace(/-/g, "")}`,
                   timestamp: String(Math.floor((m.at ?? new Date()).getTime() / 1000)),
                   type,
-                  ...(type === "text" ? { text: { body: m.text ?? "" } } : { [type]: { id: "fake-media-id" } }),
+                  ...content,
                 };
               }),
             },
@@ -149,7 +184,19 @@ export class MetaCloudAdapter implements Transport {
   }
 
   async sendText(to: string, text: string): Promise<void> {
-    const fields = { mode: this.config.sendMode, to: hashId(to, this.config.appSecret), length: text.length };
+    await this.send(to, text.length, { type: "text", text: { preview_url: false, body: text } });
+  }
+
+  async sendButtons(to: string, body: string, buttons: Button[]): Promise<void> {
+    checkButtons(body, buttons);
+    await this.send(to, body.length, {
+      type: "interactive",
+      interactive: { type: "button", body: { text: body }, action: { buttons: buttons.map((b) => ({ type: "reply", reply: { id: b.id, title: b.title } })) } },
+    }, buttons.length);
+  }
+
+  private async send(to: string, length: number, message: Record<string, unknown>, buttons?: number): Promise<void> {
+    const fields = { mode: this.config.sendMode, kind: buttons ? "buttons" : "text", to: hashId(to, this.config.appSecret), length, buttons };
     if (this.config.sendMode !== "live") {
       logLine(this.log, "wa_send", { ...fields, result: "would_send" });
       return;
@@ -159,7 +206,7 @@ export class MetaCloudAdapter implements Transport {
     const res = await this.fetchFn(`https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`, {
       method: "POST",
       headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ messaging_product: "whatsapp", recipient_type: "individual", to, type: "text", text: { preview_url: false, body: text } }),
+      body: JSON.stringify({ messaging_product: "whatsapp", recipient_type: "individual", to, ...message }),
       signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     });
     if (!res.ok) {
@@ -172,7 +219,8 @@ export class MetaCloudAdapter implements Transport {
 
 /** For tests: parses and verifies like Meta, records sends instead of sending. */
 export class FakeAdapter implements Transport {
-  readonly sent: { to: string; text: string }[] = [];
+  /** text is the body for a button message; buttons is set only for those. */
+  readonly sent: { to: string; text: string; buttons?: Button[] }[] = [];
   /** Set to make the next sends fail. */
   failSends = false;
 
@@ -189,5 +237,11 @@ export class FakeAdapter implements Transport {
   async sendText(to: string, text: string): Promise<void> {
     if (this.failSends) throw new Error("fake send failed");
     this.sent.push({ to, text });
+  }
+
+  async sendButtons(to: string, body: string, buttons: Button[]): Promise<void> {
+    checkButtons(body, buttons);
+    if (this.failSends) throw new Error("fake send failed");
+    this.sent.push({ to, text: body, buttons });
   }
 }

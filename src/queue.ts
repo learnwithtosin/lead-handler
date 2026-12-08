@@ -15,6 +15,7 @@ const LABELS: Record<QueueRow["kind"], string> = {
 
 const NUDGE: Record<string, string> = {
   sent: "sent to you on WhatsApp",
+  waiting: "waiting: you'll get it on WhatsApp after the one you're working on",
   needs_owner_template: "NOT sent: your 24h window was closed. It goes out the next time you message the business number",
   failed: "sending it to you failed. Retried the next time you message the business number",
   not_configured: "not sent: OWNER_WA_NUMBER isn't set",
@@ -37,7 +38,7 @@ export function formatQueue(rows: QueueRow[], chat: OwnerChatRow[] = []): string
       for (const f of flags) out.push(`    - ${f}`);
     }
     if (r.draft) out.push(`  ${flags.length ? "Draft (did NOT pass the checks, context only)" : "Draft"}: ${r.draft}`);
-    if (r.pending_edit) out.push(`  Your edit (failed the checks; force ${r.id} sends it): ${r.pending_edit}`);
+    if (r.pending_edit) out.push(`  Waiting for "Send anyway" (or force ${r.id}): ${r.pending_edit}`);
     if (r.nudge_status) out.push(`  Nudge: ${NUDGE[r.nudge_status] ?? r.nudge_status}`);
   }
   if (chat.length) {

@@ -38,8 +38,11 @@ export type QueueKind = "handoff" | "draft" | "needs_template";
 
 /** How an item was closed: sent (the draft, as is), edited (the owner's text), skipped, or superseded (a newer item replaced it). */
 export type Resolution = "sent" | "edited" | "skipped" | "superseded";
-/** Whether the owner was told on WhatsApp. needs_owner_template: the owner's 24h window was closed (sent when they next write). */
-export type NudgeStatus = "sent" | "needs_owner_template" | "failed" | "not_configured";
+/**
+ * Whether the owner was told on WhatsApp. waiting: behind the item the owner is working on (sent when that one is done).
+ * needs_owner_template: the owner's 24h window was closed (sent when they next write).
+ */
+export type NudgeStatus = "sent" | "waiting" | "needs_owner_template" | "failed" | "not_configured";
 
 export interface QueueRow {
   id: number;
@@ -265,11 +268,23 @@ export class Store {
     return result.changes === 1;
   }
 
-  /** Closes the conversation's open items as superseded (a newer result replaces them). Returns how many. */
-  supersedeOpen(conversationId: number, now: Date): number {
-    return this.db
-      .prepare("UPDATE owner_queue SET status = 'done', resolution = 'superseded', closed_at = ?, pending_edit = NULL WHERE conversation_id = ? AND status = 'open'")
-      .run(now.toISOString(), conversationId).changes;
+  /** Closes the conversation's open items as superseded (a newer result replaces them). Returns their ids. */
+  supersedeOpen(conversationId: number, now: Date): number[] {
+    const rows = this.db
+      .prepare(
+        "UPDATE owner_queue SET status = 'done', resolution = 'superseded', closed_at = ?, pending_edit = NULL WHERE conversation_id = ? AND status = 'open' RETURNING id",
+      )
+      .all(now.toISOString(), conversationId) as { id: number }[];
+    return rows.map((r) => r.id);
+  }
+
+  /** The oldest open item, if any. */
+  oldestOpen(): QueueRow | undefined {
+    return this.db.prepare(`${QUEUE_SELECT} WHERE q.status = 'open' ORDER BY q.id LIMIT 1`).get() as QueueRow | undefined;
+  }
+
+  openCount(): number {
+    return (this.db.prepare("SELECT COUNT(*) AS n FROM owner_queue WHERE status = 'open'").get() as { n: number }).n;
   }
 
   setNudgeStatus(id: number, status: NudgeStatus, now: Date): void {
@@ -287,16 +302,26 @@ export class Store {
       .all() as QueueRow[];
   }
 
+  /** Small owner settings kept across restarts (the current item, what the owner is typing, the last buttons). */
+  ownerState(key: string): string | undefined {
+    return (this.db.prepare("SELECT value FROM owner_state WHERE key = ?").get(key) as { value: string } | undefined)?.value;
+  }
+
+  setOwnerState(key: string, value: string | undefined): void {
+    if (value === undefined) this.db.prepare("DELETE FROM owner_state WHERE key = ?").run(key);
+    else this.db.prepare("INSERT INTO owner_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, value);
+  }
+
   /** When the owner last wrote to the business number (their own 24-hour window). */
   ownerLastAt(): Date | undefined {
-    const row = this.db.prepare("SELECT value FROM owner_state WHERE key = 'last_owner_message_at'").get() as { value: string } | undefined;
-    return row ? new Date(row.value) : undefined;
+    const value = this.ownerState("last_owner_message_at");
+    return value ? new Date(value) : undefined;
   }
 
   setOwnerLastAt(at: Date): void {
     const previous = this.ownerLastAt();
     if (previous && previous >= at) return;
-    this.db.prepare("INSERT INTO owner_state (key, value) VALUES ('last_owner_message_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(at.toISOString());
+    this.setOwnerState("last_owner_message_at", at.toISOString());
   }
 
   addOwnerChat(direction: "in" | "out", text: string, at: Date, itemId?: number): void {

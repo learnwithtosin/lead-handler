@@ -157,18 +157,37 @@ export interface GuardSources {
   conversation: string;
 }
 
-/** Returns a list of problems with the draft (empty if it's fine). */
-export function checkDraft(draft: string, sources: GuardSources): string[] {
-  const source = `${sources.profile}\n${sources.conversation.replace(TIMESTAMP, "")}`;
-  const flags: string[] = [];
+/**
+ * One problem with a draft. kind "fact" problems (invented amounts, percentages and dates, "is free"-style claims,
+ * policies not in the profile) are about what the text says; "style" ones are about how an AI draft sounds.
+ */
+export interface Issue {
+  kind: "amount" | "percentage" | "date" | "claim" | "policy" | "banned" | "length" | "dash" | "emoji";
+  /** The words in the draft that caused it ("₦70,000", "is free"...). Empty for length. */
+  text: string;
+  /** The instruction used for the AI retry and the "CHECK THESE:" list. */
+  message: string;
+}
 
-  const unknown = (kind: string, find: (t: string) => Found[]) => {
+export const FACT_KINDS: Issue["kind"][] = ["amount", "percentage", "date", "claim", "policy"];
+
+/** ₦ amounts written in the text, with their value in naira (₦60k -> 60000). */
+export function amountsIn(text: string): { text: string; value: number }[] {
+  return amounts(text).map((a) => ({ text: a.text, value: Number(a.key) }));
+}
+
+/** Every problem with the draft, in a fixed order (empty if it's fine). */
+export function findIssues(draft: string, sources: GuardSources): Issue[] {
+  const source = `${sources.profile}\n${sources.conversation.replace(TIMESTAMP, "")}`;
+  const issues: Issue[] = [];
+
+  const unknown = (kind: "amount" | "percentage" | "date", find: (t: string) => Found[]) => {
     const known = new Set(find(source).map((f) => f.key));
     const reported = new Set<string>();
     for (const f of find(draft)) {
       if (known.has(f.key) || reported.has(f.key)) continue;
       reported.add(f.key);
-      flags.push(`remove the ${kind} "${f.text}": it isn't in the profile or the conversation`);
+      issues.push({ kind, text: f.text, message: `remove the ${kind} "${f.text}": it isn't in the profile or the conversation` });
     }
   };
   unknown("amount", amounts);
@@ -179,20 +198,34 @@ export function checkDraft(draft: string, sources: GuardSources): string[] {
   const available = normalize(draft).match(DATE_AVAILABLE)?.[0];
   if (available) claims.push(available);
   for (const p of claims) {
-    flags.push(`remove "${p}": don't claim something is done or a date is free (say "I'll send the details now" / "let me check the date for you")`);
+    issues.push({
+      kind: "claim",
+      text: p,
+      message: `remove "${p}": don't claim something is done or a date is free (say "I'll send the details now" / "let me check the date for you")`,
+    });
   }
   for (const p of unbackedPolicies(draft, source)) {
-    flags.push(`check "${p}": business policies (group size, extras, limits, what's included, refunds) must come from the profile. Use the profile's wording or say "let me confirm that for you"`);
+    issues.push({
+      kind: "policy",
+      text: p,
+      message: `check "${p}": business policies (group size, extras, limits, what's included, refunds) must come from the profile. Use the profile's wording or say "let me confirm that for you"`,
+    });
   }
-  for (const p of phrasesIn(draft, BANNED)) flags.push(`remove "${p}": it sounds like AI`);
+  for (const p of phrasesIn(draft, BANNED)) issues.push({ kind: "banned", text: p, message: `remove "${p}": it sounds like AI` });
 
   const words = wordCount(draft);
-  if (words > WORD_LIMIT) flags.push(`shorten it: ${words} words, the limit is ${WORD_LIMIT}`);
-  if (draft.includes("—")) flags.push("remove the em dash (—): use a comma or full stop");
+  if (words > WORD_LIMIT) issues.push({ kind: "length", text: "", message: `shorten it: ${words} words, the limit is ${WORD_LIMIT}` });
+  if (draft.includes("—")) issues.push({ kind: "dash", text: "—", message: "remove the em dash (—): use a comma or full stop" });
   const emojis = emojisIn(draft);
-  if (emojis.length > MAX_EMOJIS) flags.push(`use at most ${MAX_EMOJIS} emoji (found ${emojis.length}: ${emojis.join(" ")})`);
+  if (emojis.length > MAX_EMOJIS) {
+    issues.push({ kind: "emoji", text: emojis.join(" "), message: `use at most ${MAX_EMOJIS} emoji (found ${emojis.length}: ${emojis.join(" ")})` });
+  }
+  return issues;
+}
 
-  return flags;
+/** Returns a list of problems with the draft (empty if it's fine). */
+export function checkDraft(draft: string, sources: GuardSources): string[] {
+  return findIssues(draft, sources).map((i) => i.message);
 }
 
 /** Common Nigerian Pidgin words and phrases. Matched as whole words, case-insensitively. */

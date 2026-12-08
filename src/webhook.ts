@@ -159,7 +159,7 @@ export class LeadApp {
         continue;
       }
       // Commands only count from OWNER_WA_NUMBER. A customer's "ok 2" is an ordinary message (it may be a real reply).
-      if (m.kind === "text" && m.text && looksLikeCommand(m.text)) logLine(log, "owner_cmd", { result: "ignored_not_owner" });
+      if (m.button || (m.kind === "text" && m.text && looksLikeCommand(m.text))) logLine(log, "owner_cmd", { result: "ignored_not_owner" });
       const conv = store.upsertConversation(m.from, m.name, now);
       store.addMessage(conv, { role: "customer", kind: m.kind, type: m.type, text: m.text, at: m.at, waMessageId: m.id });
       logLine(log, "message", { conv, kind: m.kind, type: m.type, result: "stored" });
@@ -269,7 +269,7 @@ export class LeadApp {
     const meta = { bucket: decision.result?.bucket, objection: decision.result?.objection };
     // This result replaces anything still open for the conversation, so a stale draft can't be approved.
     const superseded = store.supersedeOpen(conv, this.now());
-    if (superseded) logLine(log, "queue", { conv, superseded });
+    if (superseded.length) logLine(log, "queue", { conv, superseded: superseded.length });
 
     if (decision.action === "send" && draft) {
       try {
@@ -278,13 +278,14 @@ export class LeadApp {
         store.addMessage(conv, { role: "business", kind: "text", type: "text", text: draft, at: now, processed: true, sendMode: this.deps.sendMode });
         store.addDecision(conv, { action: "sent", code: "ready", ...meta }, now);
         logLine(log, "decision", { conv, action: "sent", bucket: meta.bucket });
+        await this.owner.afterDecision(undefined, superseded);
         return;
       } catch (err) {
         decision = { action: "queue", kind: "handoff", code: "send_failed", reason: "Sending the reply failed. Please send it yourself.", result: decision.result, flags: [] };
         logLine(log, "wa_send", { conv, result: "fail", reason: failureReason(err) });
       }
     }
-    if (decision.action !== "queue") return;
+    if (decision.action !== "queue") return this.owner.afterDecision(undefined, superseded);
     const now = this.now();
     const decisionId = store.addDecision(conv, { action: "queued", kind: decision.kind, code: decision.code, ...meta }, now);
     const itemId = store.addQueueItem(
@@ -294,7 +295,7 @@ export class LeadApp {
       now,
     );
     logLine(log, "decision", { conv, action: "queued", kind: decision.kind, code: decision.code, bucket: meta.bucket, item: itemId });
-    await this.owner.nudge(itemId);
+    await this.owner.afterDecision(itemId, superseded);
   }
 }
 
