@@ -15,7 +15,6 @@ const LABELS: Record<QueueRow["kind"], string> = {
 
 const NUDGE: Record<string, string> = {
   sent: "sent to you on WhatsApp",
-  waiting: "waiting: you'll get it on WhatsApp after the one you're working on",
   needs_owner_template: "NOT sent: your 24h window was closed. It goes out the next time you message the business number",
   failed: "sending it to you failed. Retried the next time you message the business number",
   not_configured: "not sent: OWNER_WA_NUMBER isn't set",

@@ -13,9 +13,19 @@ const valid = {
   draft_reply: "Hi Client 1!",
 };
 
+/** Older prompts (v1-v5) don't send the auto-reply fields: they default to "not simple". */
+const defaults = { question_type: "other", simple: false, confidence: "low" };
+
 test("accepts valid JSON, with or without a ```json fence", () => {
-  assert.deepEqual(parseClassification(JSON.stringify(valid)), valid);
-  assert.deepEqual(parseClassification("```json\n" + JSON.stringify(valid) + "\n```"), valid);
+  assert.deepEqual(parseClassification(JSON.stringify(valid)), { ...valid, ...defaults });
+  assert.deepEqual(parseClassification("```json\n" + JSON.stringify(valid) + "\n```"), { ...valid, ...defaults });
+});
+
+test("auto-reply fields: read when valid; missing or odd values fall back to not simple, never a retry", () => {
+  const full = { ...valid, question_type: "price", simple: true, confidence: "high", topic: "  the Mini\nPortrait price " };
+  assert.deepEqual(parseClassification(JSON.stringify(full)), { ...full, topic: "the Mini Portrait price" });
+  const odd = { ...valid, question_type: "pricing", simple: "yes", confidence: "very high", topic: "" };
+  assert.deepEqual(parseClassification(JSON.stringify(odd)), { ...valid, ...defaults });
 });
 
 test("rejects bad JSON, wrong bucket, wrong objection, empty draft", () => {

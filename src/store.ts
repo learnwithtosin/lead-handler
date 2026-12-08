@@ -39,10 +39,10 @@ export type QueueKind = "handoff" | "draft" | "needs_template";
 /** How an item was closed: sent (the draft, as is), edited (the owner's text), skipped, or superseded (a newer item replaced it). */
 export type Resolution = "sent" | "edited" | "skipped" | "superseded";
 /**
- * Whether the owner was told on WhatsApp. waiting: behind the item the owner is working on (sent when that one is done).
+ * Whether the owner was told on WhatsApp.
  * needs_owner_template: the owner's 24h window was closed (sent when they next write).
  */
-export type NudgeStatus = "sent" | "waiting" | "needs_owner_template" | "failed" | "not_configured";
+export type NudgeStatus = "sent" | "needs_owner_template" | "failed" | "not_configured";
 
 export interface QueueRow {
   id: number;
@@ -73,6 +73,10 @@ export interface OwnerChatRow {
   text: string;
   at: string;
   item_id: number | null;
+  /** Our message's WhatsApp ID (outgoing) or theirs (incoming): how a swipe-reply finds its item. */
+  wa_message_id: string | null;
+  /** Outgoing button messages: JSON array of button IDs, so a swiped "1/2/3" picks from that message. */
+  buttons: string | null;
 }
 
 export interface DecisionInput {
@@ -145,8 +149,11 @@ CREATE TABLE IF NOT EXISTS owner_chat (
 );
 `;
 
-/** Columns added to owner_queue after Stage 3; existing databases get them on startup. */
-const QUEUE_COLUMNS = ["nudge_status TEXT", "nudged_at TEXT", "resolution TEXT", "closed_at TEXT", "pending_edit TEXT"];
+/** Columns added after a table was first created; existing databases get them on startup. */
+const ADDED_COLUMNS: Record<string, string[]> = {
+  owner_queue: ["nudge_status TEXT", "nudged_at TEXT", "resolution TEXT", "closed_at TEXT", "pending_edit TEXT"],
+  owner_chat: ["wa_message_id TEXT", "buttons TEXT"],
+};
 
 const QUEUE_SELECT = "SELECT q.*, c.name, c.wa_id FROM owner_queue q JOIN conversations c ON c.id = q.conversation_id";
 
@@ -160,10 +167,13 @@ export class Store {
     if (path !== ":memory:") this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SCHEMA);
-    const have = new Set((this.db.prepare("PRAGMA table_info(owner_queue)").all() as { name: string }[]).map((c) => c.name));
-    for (const column of QUEUE_COLUMNS) {
-      if (!have.has(column.split(" ")[0])) this.db.exec(`ALTER TABLE owner_queue ADD COLUMN ${column}`);
+    for (const [table, columns] of Object.entries(ADDED_COLUMNS)) {
+      const have = new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name));
+      for (const column of columns) {
+        if (!have.has(column.split(" ")[0])) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
+      }
     }
+    this.db.exec("CREATE INDEX IF NOT EXISTS owner_chat_by_wa_id ON owner_chat (wa_message_id)");
   }
 
   /** Records a WhatsApp message ID. Returns false if it was already seen (a duplicate delivery). */
@@ -278,9 +288,9 @@ export class Store {
     return rows.map((r) => r.id);
   }
 
-  /** The oldest open item, if any. */
-  oldestOpen(): QueueRow | undefined {
-    return this.db.prepare(`${QUEUE_SELECT} WHERE q.status = 'open' ORDER BY q.id LIMIT 1`).get() as QueueRow | undefined;
+  /** The newest open item, if any (a bare button ID from the simulator means this one). */
+  newestOpen(): QueueRow | undefined {
+    return this.db.prepare(`${QUEUE_SELECT} WHERE q.status = 'open' ORDER BY q.id DESC LIMIT 1`).get() as QueueRow | undefined;
   }
 
   openCount(): number {
@@ -324,8 +334,15 @@ export class Store {
     this.setOwnerState("last_owner_message_at", at.toISOString());
   }
 
-  addOwnerChat(direction: "in" | "out", text: string, at: Date, itemId?: number): void {
-    this.db.prepare("INSERT INTO owner_chat (direction, text, at, item_id) VALUES (?, ?, ?, ?)").run(direction, text, at.toISOString(), itemId ?? null);
+  addOwnerChat(direction: "in" | "out", text: string, at: Date, itemId?: number, extra: { waMessageId?: string; buttons?: string[] } = {}): void {
+    this.db
+      .prepare("INSERT INTO owner_chat (direction, text, at, item_id, wa_message_id, buttons) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(direction, text, at.toISOString(), itemId ?? null, extra.waMessageId ?? null, extra.buttons ? JSON.stringify(extra.buttons) : null);
+  }
+
+  /** Our message to the owner with this WhatsApp ID (what a swipe-reply points at). */
+  ownerChatByWaId(waMessageId: string): OwnerChatRow | undefined {
+    return this.db.prepare("SELECT * FROM owner_chat WHERE wa_message_id = ? AND direction = 'out'").get(waMessageId) as OwnerChatRow | undefined;
   }
 
   /** The latest owner chat lines, oldest first. */

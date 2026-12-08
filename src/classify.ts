@@ -11,6 +11,25 @@ import { describeTiming, localToday, takeTodayFlag, timing } from "./timing.js";
 
 export const BUCKETS = ["hot", "warm", "lukewarm", "cold", "not_interested"] as const;
 export const OBJECTIONS = ["price", "timing", "trust", "none"] as const;
+/** What the lead's latest messages ask about. The first seven are the "simple" fact questions a profile can answer. */
+export const QUESTION_TYPES = [
+  "price",
+  "included",
+  "location",
+  "booking",
+  "payment",
+  "turnaround",
+  "portfolio",
+  "availability",
+  "negotiation",
+  "complaint",
+  "custom",
+  "opt_out",
+  "other",
+  "none",
+] as const;
+export const CONFIDENCES = ["high", "low"] as const;
+export type QuestionType = (typeof QUESTION_TYPES)[number];
 
 export interface Classification {
   bucket: (typeof BUCKETS)[number];
@@ -18,12 +37,20 @@ export interface Classification {
   reason: string;
   next_step: string;
   draft_reply: string;
+  /** Missing or invalid in the model's reply: "other" (never auto-replied). */
+  question_type: QuestionType;
+  /** The model's view: a straightforward fact question the profile fully answers. Missing or invalid: false. */
+  simple: boolean;
+  /** Missing or invalid: "low". */
+  confidence: (typeof CONFIDENCES)[number];
+  /** A few words for what the lead asked about ("the Mini Portrait price"), for the owner's FYI. Optional. */
+  topic?: string;
 }
 
 /** Profile lines the prompt needs, e.g. "- **Price range:** ₦60,000 to ₦450,000" -> {price_range}. */
 const PROFILE_FIELDS = { business_name: "Business name", offer: "Offer", price_range: "Price range", tone: "Tone" } as const;
 
-export const DEFAULT_PROMPT = "prompts/classify-v5.md";
+export const DEFAULT_PROMPT = "prompts/classify-v6.md";
 
 /** The model's reply wasn't valid JSON in the expected shape. */
 export class InvalidOutputError extends Error {}
@@ -40,7 +67,7 @@ export function parseClassification(raw: string): Classification {
   if (typeof data !== "object" || data === null || Array.isArray(data)) {
     throw new InvalidOutputError("the reply was not a JSON object");
   }
-  const { bucket, objection, reason, next_step, draft_reply } = data as Record<string, unknown>;
+  const { bucket, objection, reason, next_step, draft_reply, question_type, simple, confidence, topic } = data as Record<string, unknown>;
   if (!BUCKETS.includes(bucket as never)) {
     throw new InvalidOutputError(`"bucket" must be one of ${BUCKETS.join(", ")} (got ${JSON.stringify(bucket)})`);
   }
@@ -57,6 +84,12 @@ export function parseClassification(raw: string): Classification {
     objection: objection as Classification["objection"],
     next_step: text("next_step", next_step),
     draft_reply: text("draft_reply", draft_reply),
+    // The auto-reply fields are fail-safe rather than required: missing or odd values (or an older prompt)
+    // just mean "not simple", so the draft goes to the owner. No retry is spent on them.
+    question_type: QUESTION_TYPES.includes(question_type as never) ? (question_type as QuestionType) : "other",
+    simple: simple === true,
+    confidence: confidence === "high" ? "high" : "low",
+    ...(typeof topic === "string" && topic.trim() ? { topic: topic.replace(/\s+/g, " ").trim().slice(0, 80) } : {}),
   };
 }
 
@@ -238,8 +271,10 @@ export async function classify(prepared: Prepared, profile: string, options: Cla
 }
 
 /** A draft as the business owner will see it: first names back in, scrubbed details restored. */
-export const restoreNames = (result: Classification, prepared: Prepared) =>
-  unscrub(result.draft_reply, prepared.scrubbed.mapping, { firstNames: true });
+export const restoreNames = (result: Classification, prepared: Prepared) => restoreText(result.draft_reply, prepared);
+
+/** Any model text (e.g. the topic) with first names and scrubbed details put back, for the owner only. */
+export const restoreText = (text: string, prepared: Prepared) => unscrub(text, prepared.scrubbed.mapping, { firstNames: true });
 
 function readInput(path: string, what: string): string {
   try {

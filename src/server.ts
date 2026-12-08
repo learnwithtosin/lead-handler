@@ -44,7 +44,7 @@ function main(): void {
   const transport = new MetaCloudAdapter(settings, log);
   let app: LeadApp;
   try {
-    app = new LeadApp({ store, transport, profile, template, burstWaitMs: settings.burstWaitMs, log, sendMode: settings.sendMode, autoSend: settings.autoSend, llm, ownerNumber: settings.ownerNumber });
+    app = new LeadApp({ store, transport, profile, template, burstWaitMs: settings.burstWaitMs, log, sendMode: settings.sendMode, autoReply: settings.autoReply, ownerFyi: settings.ownerFyi, llm, ownerNumber: settings.ownerNumber });
   } catch (err) {
     console.error((err as Error).message);
     process.exitCode = 1;
@@ -57,7 +57,7 @@ function main(): void {
 
   const server = createWebhookServer(app, transport, { verifyToken: settings.verifyToken, log });
   server.listen(settings.port, () => {
-    logLine(log, "server", { event: "listening", port: settings.port, send_mode: settings.sendMode, auto_send: String(settings.autoSend), burst_wait_s: settings.burstWaitMs / 1000, owner: settings.ownerNumber ? "configured" : "none", resumed });
+    logLine(log, "server", { event: "listening", port: settings.port, send_mode: settings.sendMode, auto_reply: settings.autoReply, owner_fyi: settings.ownerFyi, burst_wait_s: settings.burstWaitMs / 1000, owner: settings.ownerNumber ? "configured" : "none", resumed });
   });
 
   const stop = () => {

@@ -4,11 +4,11 @@
 // Logs carry ids, counts and codes only: never message text, names or numbers.
 import { createServer, type IncomingMessage as HttpRequest, type Server } from "node:http";
 import { timingSafeEqual } from "node:crypto";
-import { classify, prepare, profileField, restoreNames, type Handoff, type Outcome, type Prepared } from "./classify.js";
-import { decide, renderTurns, sinceLastReply, windowOpen, withoutClientName, type Decision } from "./decide.js";
+import { classify, prepare, profileField, restoreNames, restoreText, type Handoff, type Outcome, type Prepared } from "./classify.js";
+import { decide, renderTurns, sinceLastReply, windowOpen, withoutClientName, type AutoReply, type Decision } from "./decide.js";
 import { ConfigError, envValue, failureReason, logLine, type Env, type Llm, type Logger } from "./llm.js";
-import { looksLikeCommand, normalizeNumber, OwnerDesk } from "./owner.js";
-import type { Store } from "./store.js";
+import { looksLikeCommand, normalizeNumber, OwnerDesk, type OwnerFyi } from "./owner.js";
+import type { ConversationRow, Store } from "./store.js";
 import { localToday } from "./timing.js";
 import type { IncomingMessage, SendMode, Transport } from "./transport.js";
 
@@ -22,8 +22,10 @@ export interface ServerConfig {
   accessToken?: string;
   phoneNumberId?: string;
   sendMode: SendMode;
-  /** AUTO_SEND: false (default) puts every result in the owner queue, even in live mode. */
-  autoSend: boolean;
+  /** AUTO_REPLY: "simple" (default) answers simple fact questions by itself; "off" sends everything to the owner. */
+  autoReply: AutoReply;
+  /** OWNER_FYI: "each" (default) tells the owner about every auto-reply; "off" doesn't. */
+  ownerFyi: OwnerFyi;
   burstWaitMs: number;
   retentionDays: number;
   port: number;
@@ -39,11 +41,11 @@ function numberSetting(env: Env, name: string, fallback: number, min: number): n
   return n;
 }
 
-function booleanSetting(env: Env, name: string, fallback: boolean): boolean {
+function choiceSetting<T extends string>(env: Env, name: string, choices: readonly T[], fallback: T): T {
   const raw = envValue(env, name)?.toLowerCase();
   if (raw === undefined) return fallback;
-  if (raw === "true" || raw === "false") return raw === "true";
-  throw new ConfigError(`${name} in .env must be true or false (got "${raw}").`);
+  if (choices.includes(raw as T)) return raw as T;
+  throw new ConfigError(`${name} in .env must be ${choices.join(" or ")} (got "${raw}").`);
 }
 
 /** Server settings from .env. Throws ConfigError with a message for the owner. */
@@ -60,13 +62,18 @@ export function loadServerConfig(env: Env = process.env): ServerConfig {
   if (sendMode === "live" && (!accessToken || !phoneNumberId)) {
     throw new ConfigError("SEND_MODE=live needs WA_ACCESS_TOKEN and WA_PHONE_NUMBER_ID in .env.");
   }
+  if (envValue(env, "AUTO_SEND") !== undefined) {
+    // Refuse rather than guess: AUTO_SEND=false meant "never send by itself", and AUTO_REPLY's default does.
+    throw new ConfigError("AUTO_SEND was replaced by AUTO_REPLY. Remove AUTO_SEND from .env and set AUTO_REPLY=simple (answer simple questions) or AUTO_REPLY=off.");
+  }
   return {
     verifyToken,
     appSecret,
     accessToken,
     phoneNumberId,
     sendMode,
-    autoSend: booleanSetting(env, "AUTO_SEND", false),
+    autoReply: choiceSetting(env, "AUTO_REPLY", ["simple", "off"] as const, "simple"),
+    ownerFyi: choiceSetting(env, "OWNER_FYI", ["each", "off"] as const, "each"),
     burstWaitMs: numberSetting(env, "BURST_WAIT_SECONDS", 8, 0) * 1000,
     retentionDays: numberSetting(env, "RETENTION_DAYS", 30, 1),
     port: Math.floor(numberSetting(env, "PORT", 3000, 1)),
@@ -103,8 +110,10 @@ export interface AppDeps {
   log: Logger;
   /** "dry-run" or "live", recorded on stored business messages. */
   sendMode: SendMode;
-  /** False (the default): nothing is sent automatically; every result goes to the owner queue. */
-  autoSend?: boolean;
+  /** "simple" (the default): simple fact questions are answered automatically; "off": everything goes to the owner. */
+  autoReply?: AutoReply;
+  /** "each" (the default): the owner gets an FYI for every auto-reply. */
+  ownerFyi?: OwnerFyi;
   /** Undefined: classify() builds Gemini from .env (and hands off if there's no key). Tests pass a fake. */
   llm?: Llm;
   now?: () => Date;
@@ -133,7 +142,7 @@ export class LeadApp {
   constructor(private readonly deps: AppDeps) {
     this.now = deps.now ?? (() => new Date());
     this.timers = deps.timers ?? realTimers;
-    this.owner = new OwnerDesk({ ...deps, ownerNumber: deps.ownerNumber && normalizeNumber(deps.ownerNumber), now: this.now });
+    this.owner = new OwnerDesk({ ...deps, ownerNumber: deps.ownerNumber && normalizeNumber(deps.ownerNumber), autoReply: deps.autoReply ?? "simple", now: this.now });
     const name = profileField(deps.profile, "Business name");
     if (!name) throw new ConfigError('The profile needs a "Business name" line.');
     this.businessName = name;
@@ -246,23 +255,15 @@ export class LeadApp {
     const lastCustomer = messages.filter((m) => m.role === "customer").at(-1);
     const open = windowOpen(lastCustomer && new Date(lastCustomer.at), this.now());
     const customerText = burst.map((m) => m.text ?? "").join("\n");
-    let decision = decide(outcome, customerText, open);
-    if (decision.action === "send" && !this.deps.autoSend) {
-      decision = {
-        action: "queue",
-        kind: "draft",
-        code: "auto_send_off",
-        reason: "This draft could have been sent automatically, but AUTO_SEND is off. Approve and send it yourself.",
-        result: decision.result,
-        flags: [],
-      };
-    }
+    const decision = decide(outcome, customerText, open, { autoReply: this.deps.autoReply ?? "simple", profile });
     store.markProcessed(conv, upTo); // before sending: a crash must never cause a second send
-    await this.apply(conv, conversation.wa_id, decision, prepared, !!conversation.name);
+    await this.apply(conv, conversation, decision, prepared);
   }
 
-  private async apply(conv: number, waId: string, decision: Decision, prepared: Prepared | undefined, hasName: boolean): Promise<void> {
+  private async apply(conv: number, conversation: ConversationRow, decision: Decision, prepared: Prepared | undefined): Promise<void> {
     const { store, log, transport } = this.deps;
+    const waId = conversation.wa_id;
+    const hasName = !!conversation.name;
     // No WhatsApp name: drop the name ("Hi!") rather than greet them as "Customer".
     const result = decision.result && !hasName ? { ...decision.result, draft_reply: withoutClientName(decision.result.draft_reply) } : decision.result;
     const draft = result && prepared ? restoreNames(result, prepared) : undefined;
@@ -277,8 +278,10 @@ export class LeadApp {
         const now = this.now();
         store.addMessage(conv, { role: "business", kind: "text", type: "text", text: draft, at: now, processed: true, sendMode: this.deps.sendMode });
         store.addDecision(conv, { action: "sent", code: "ready", ...meta }, now);
-        logLine(log, "decision", { conv, action: "sent", bucket: meta.bucket });
+        logLine(log, "decision", { conv, action: "sent", bucket: meta.bucket, question: decision.result.question_type });
         await this.owner.afterDecision(undefined, superseded);
+        const topic = decision.result.topic && prepared ? restoreText(decision.result.topic, prepared) : undefined;
+        await this.owner.fyi(conversation, topic, decision.result.question_type, draft);
         return;
       } catch (err) {
         decision = { action: "queue", kind: "handoff", code: "send_failed", reason: "Sending the reply failed. Please send it yourself.", result: decision.result, flags: [] };

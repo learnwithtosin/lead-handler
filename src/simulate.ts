@@ -1,5 +1,5 @@
 // npm run simulate -- "<message>" [--from=<number>] [--owner] [--button=send|change|ignore|reply|done[:<item>]] [--name=<name>] [--type=image]
-// --owner sends as OWNER_WA_NUMBER. --button taps a reply button (with no item, it's the item the owner is on now);
+// --owner sends as OWNER_WA_NUMBER. --button taps a reply button (with no item, it's the newest open item);
 // "Send anyway" is --button=force. --from= accepts +234..., 234... or 0... .
 // Posts a correctly signed, Meta-format webhook to the LOCAL server (127.0.0.1:PORT). Never contacts Meta.
 // Then: wait BURST_WAIT_SECONDS and run `npm run queue` (or watch the server's log lines).

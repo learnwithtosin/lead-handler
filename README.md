@@ -59,12 +59,12 @@ npm run queue                     # what's waiting for you
 
 For each customer, the server waits `BURST_WAIT_SECONDS` (8) after their last message and then classifies the whole conversation once. It then either:
 
-- **sends** the draft (dry-run: logs "would send"), only with `AUTO_SEND=true` (default `false`: everything is queued) and only if the draft passed every check, the customer wrote in the last 24 hours, and neither the customer nor the draft touches dates/availability, prices being negotiated or discounts, complaints, opting out, or a promise to check something; or
+- **answers it at once** (dry-run: logs "would send") if it's a simple question (`AUTO_REPLY=simple`, the default): a price, packages, what's included, location, how to book, deposit/payment, delivery time or the portfolio; the AI is confident and marks it simple; every fact in the reply is in the profile and it passed every check; the customer wrote in the last 24 hours; and nothing touches dates/availability, discounts or negotiating, complaints or refunds, custom requests, opting out, or a promise to check something. You get a short FYI: `Ada asked about the Mini Portrait price. I replied: "…" ✅` (`OWNER_FYI=off` to stop them); or
 - **queues it for you** (`npm run queue`): `HANDOFF` (reply yourself: the AI failed, a photo/voice note, or a send failed), `DRAFT TO APPROVE` (a checked draft that needs you, e.g. about availability), or `NEEDS A TEMPLATE` (the customer's last message is over 24 hours old, so WhatsApp only allows a template).
 
 ### Approving from WhatsApp
 
-Set `OWNER_WA_NUMBER` in `.env`. You get one customer at a time, in plain words with buttons:
+Set `OWNER_WA_NUMBER` in `.env`. Every customer that needs you is sent to you straight away, in plain words with buttons:
 
 ```
 New message from Ada 👋
@@ -75,13 +75,13 @@ Suggested reply:
 ```
 
 - **Send**: the suggested reply goes to Ada. You get "Sent to Ada ✅" (in test mode: "Test mode: this would have gone to Ada ✅").
-- **Change it** (or **Reply** when there's no suggestion): you're asked "Type the reply you want to send to Ada." and your next message is the reply. If it says something that doesn't match your profile (a price, a date, "is free"), you get a plain warning, e.g. "Heads up: your reply says ₦70,000 but your price list says ₦60,000.", with **[Send anyway] [Change it]**. You're the authority on your prices and dates; nothing is sent until you choose.
+- **Change it** (or **Reply** when there's no suggestion): you're asked "Type the reply you want to send to Ada." and your next message is the reply. With several customers open, swipe right on a customer's message to reply to that one; otherwise your text goes to the customer whose Change it you tapped last. The confirmation always names who it went to ("Sent to Ada ✅"). Swiping "ok" onto a message is the same as Send. If your reply says something that doesn't match your profile (a price, a date, "is free"), you get a plain warning, e.g. "Heads up: your reply to Ada says ₦70,000 but your price list says ₦60,000.", with **[Send anyway] [Change it]**. You're the authority on your prices and dates; nothing is sent until you choose.
 - **Ignore**: "Okay, ignored. Ada won't get a reply from me."
-- No buttons? Type 1, 2 or 3 for the first, second or third button. "help" explains this in two lines.
+- No buttons? Type 1, 2 or 3 for the first, second or third button of the latest message (or swipe onto a message and type the number). "help" explains this in two lines.
 
-When you're done with one, the next waiting customer is sent (oldest first). Tapping an old button for a customer that's finished says "That one's already done ✅". If a customer writes again before you've answered, you get their newest message instead. Only `OWNER_WA_NUMBER` can do any of this: buttons and commands from other numbers are ignored and logged, and treated as normal customer messages.
+Each message has its own buttons, so you can answer them in any order. Tapping an old button for a customer that's finished says "That one's already done ✅". If a customer writes again before you've answered, you get their newest message and the old one's buttons say it was replaced. Only `OWNER_WA_NUMBER` can do any of this: buttons and commands from other numbers are ignored and logged, and treated as normal customer messages.
 
-Sends still follow `SEND_MODE` (dry-run sends nothing) and the customer's 24-hour window. WhatsApp's 24-hour rule applies to your chat too: if you haven't messaged the business number in the last 24 hours, the next customer waits until you message it (even just "hi"). `npm run queue` shows where each customer is and the recent owner chat (in dry-run, the only place to see it).
+Sends still follow `SEND_MODE` (dry-run sends nothing) and the customer's 24-hour window. WhatsApp's 24-hour rule applies to your chat too: if you haven't messaged the business number in the last 24 hours, messages wait until you message it (even just "hi"), then up to 5 come at once. FYIs for auto-replies are skipped while your window is closed. `npm run queue` shows where each customer is and the recent owner chat (in dry-run, the only place to see it).
 
 Test locally:
 
@@ -109,6 +109,6 @@ Conversations, messages, decisions and the queue are stored in `data/lead-handle
 - `src/store.ts`: SQLite storage and retention.
 - `src/server.ts`, `src/simulate.ts`, `src/queue.ts`: `npm run server`, `simulate`, `queue`.
 - `src/llm.ts`: the only file that talks to Gemini. Retries, fallback model, per-call timeout, per-message and daily call caps, and the one-line-per-call log. The model client can be swapped (tests use a fake).
-- `prompts/classify-v5.md`: the classification prompt (default). `v1` to `v4` are kept for comparison.
+- `prompts/classify-v6.md`: the classification prompt (default): v5 plus the auto-reply fields (`question_type`, `simple`, `confidence`, `topic`). `v1` to `v5` are kept for comparison.
 - `profiles/`: one business profile per file. Keep the `Business name`, `Offer`, `Price range` and `Tone` lines; the prompt uses them.
 - `samples/`: made-up conversations for testing. The first line, `EXPECTED: <bucket>`, is used by eval and removed before scrubbing, so it never reaches the model.

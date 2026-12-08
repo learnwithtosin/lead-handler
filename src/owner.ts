@@ -1,18 +1,21 @@
 // Owner approvals over WhatsApp, written for a non-technical owner.
-// One item at a time: the owner gets the "current" item with buttons ([Send] [Change it] [Ignore], or [Reply] [Ignore]
-// when there's no suggested reply). When it's done, the next waiting one (oldest first) is sent. Item numbers are never
-// shown; they ride in the button IDs ("send:12"), so a late tap on an old message still reaches the right item.
-// Typing 1 / 2 / 3 picks the matching button of the last button message. After [Change it] / [Reply], the owner's next
-// text is the reply: it's checked, and any problem is explained in plain words with [Send anyway] [Change it].
+// Every queue item is sent to the owner as soon as it's created, each with its own buttons
+// ([Send] [Change it] [Ignore], or [Reply] [Ignore] when there's no suggested reply). Item numbers are never shown;
+// they ride in the button IDs ("send:12"), so a late tap still reaches the right item.
+// Typed text after [Change it] / [Reply]: if the owner swipe-replied to one of our messages (WhatsApp context.id),
+// it goes to that message's customer; otherwise to the customer whose Change it / Reply they tapped most recently.
+// Confirmations always name the customer ("Sent to Ada ✅"), so a mix-up is visible. Fact problems in the owner's
+// text are explained in plain words with [Send anyway] [Change it]. Typing 1 / 2 / 3 picks a button.
+// Auto-replies (AUTO_REPLY=simple) are reported with a short FYI, no buttons (OWNER_FYI=each).
 // Hidden shortcuts for power users: ok N / edit N <text> / skip N / force N / help.
 // Commands are accepted only from OWNER_WA_NUMBER. The owner's chat follows the 24-hour rule too: if they haven't
-// written in 24 hours, the nudge waits (needs_owner_template) and goes out the next time they write.
+// written in 24 hours, nudges wait (needs_owner_template) and go out the next time they write.
 // Logs carry item numbers and codes only: never message text, names or numbers.
-import { profileField } from "./classify.js";
-import { renderTurns, windowOpen } from "./decide.js";
+import { profileField, type QuestionType } from "./classify.js";
+import { renderTurns, windowOpen, type AutoReply } from "./decide.js";
 import { amountsIn, FACT_KINDS, findIssues, type Issue } from "./guard.js";
 import { failureReason, logLine, type Logger } from "./llm.js";
-import type { NudgeStatus, QueueRow, Resolution, Store } from "./store.js";
+import type { NudgeStatus, OwnerChatRow, QueueRow, Resolution, Store } from "./store.js";
 import { MAX_BODY, type Button, type IncomingMessage, type SendMode, type Transport } from "./transport.js";
 
 /** Used for numbers written with a leading 0 (national format), e.g. 0803... */
@@ -48,6 +51,9 @@ export function parseCommand(text: string): Command | undefined {
 /** True if a message would be a command coming from the owner (used to log, and ignore, commands from anyone else). */
 export const looksLikeCommand = (text: string) => parseCommand(text) !== undefined;
 
+/** A swiped "ok" on a message the owner hasn't asked to change means Send, not "send the word ok to the customer". */
+const APPROVE = /^(?:ok|okay|yes|yep|send|send it|👍)[.!]*$/i;
+
 export type Action = "send" | "change" | "ignore" | "reply" | "force" | "done";
 const ACTIONS: Action[] = ["send", "change", "ignore", "reply", "force", "done"];
 
@@ -63,7 +69,7 @@ const TITLES: Record<Action, string> = {
 /** A reply button for one item: the id carries the item, so a late tap still finds it. */
 export const button = (action: Action, item: number, title = TITLES[action]): Button => ({ id: `${action}:${item}`, title });
 
-/** "send:12" -> { action: "send", item: 12 }. A bare "send" means the current item (used by the simulator). */
+/** "send:12" -> { action: "send", item: 12 }. A bare "send" means the newest open item (used by the simulator). */
 export function parseButtonId(id: string): { action: Action; item?: number } | undefined {
   const m = /^([a-z]+)(?::(\d{1,9}))?$/.exec(id.trim());
   if (!m || !ACTIONS.includes(m[1] as Action)) return undefined;
@@ -76,28 +82,30 @@ export const IDLE = "Hi! No new messages right now. I'll message you here when a
 export const ALREADY_DONE = "That one's already done ✅";
 const NOT_FOUND = "I couldn't find that one.";
 const TEXT_ONLY = "I can only send text replies for now.";
+const MAX_CATCH_UP = 5;
 
-export const helpText = (business: string) =>
+export const helpText = (business: string, autoReply: AutoReply) =>
   [
-    `I'm your ${business} assistant. When a customer writes, I'll send you their message here with a suggested reply.`,
-    "Tap Send, Change it or Ignore (or type 1, 2 or 3).",
+    autoReply === "simple"
+      ? `I'm your ${business} assistant. I answer simple questions (prices, packages, booking) myself and tell you; everything else I send you here with a suggested reply.`
+      : `I'm your ${business} assistant. When a customer writes, I'll send you their message here with a suggested reply.`,
+    "Tap Send, Change it or Ignore under each message (or type 1, 2 or 3). To answer one yourself, tap Change it, or swipe right on it and type your reply.",
   ].join("\n");
 
 const LAST_MESSAGE_CHARS = 150;
 
 /** The customer's first name for the owner, or their number if WhatsApp sent no name. */
-const firstName = (row: Pick<QueueRow, "name" | "wa_id">) => row.name?.trim().split(/\s+/)[0] || `+${row.wa_id}`;
+export const firstName = (row: { name: string | null; wa_id: string }) => row.name?.trim().split(/\s+/)[0] || `+${row.wa_id}`;
 
 const clip = (text: string, max: number) => {
   const one = text.replace(/\s+/g, " ").trim();
   return one.length > max ? `${one.slice(0, max - 1).trimEnd()}…` : one;
 };
 
-/** The nudge for one item: plain words, no item number, with its buttons. */
-export function formatNudge(row: QueueRow, lastMessage: string, waitingAfter = 0): { body: string; buttons: Button[] } {
+/** The nudge for one item: plain words, no item number, with its own buttons. */
+export function formatNudge(row: QueueRow, lastMessage: string): { body: string; buttons: Button[] } {
   const who = firstName(row);
   const head = [`New message from ${who} 👋`, `"${clip(lastMessage, LAST_MESSAGE_CHARS)}"`];
-  const tail = waitingAfter > 0 ? ["", `(${waitingAfter} more waiting after this one)`] : [];
   let middle: string[];
   let buttons: Button[];
   if (row.kind === "needs_template") {
@@ -110,9 +118,27 @@ export function formatNudge(row: QueueRow, lastMessage: string, waitingAfter = 0
     middle = ["I didn't write a reply for this one. Tap Reply to type your answer."];
     buttons = [button("reply", row.id), button("ignore", row.id)];
   }
-  let body = [...head, ...middle, ...tail].join("\n");
+  let body = [...head, ...middle].join("\n");
   if (body.length > MAX_BODY) body = `${body.slice(0, MAX_BODY - 1)}…`;
   return { body, buttons };
+}
+
+/** Plain words for each simple question type, used when the AI gave no topic. */
+const TOPICS: Partial<Record<QuestionType, string>> = {
+  price: "prices",
+  included: "what's included",
+  location: "where you work",
+  booking: "how to book",
+  payment: "the deposit and payment",
+  turnaround: "how long delivery takes",
+  portfolio: "your portfolio",
+};
+
+/** The FYI after an auto-reply: "Shosh asked about the Mini Portrait price. I replied: "…" ✅". */
+export function formatFyi(who: string, topic: string | undefined, questionType: QuestionType, reply: string, sendMode: SendMode): string {
+  const about = topic?.replace(/[.!?]+$/, "").trim() || TOPICS[questionType] || "something simple";
+  const replied = sendMode === "live" ? "I replied" : "Test mode: I would have replied";
+  return `${who} asked about ${about}. ${replied}: "${reply}" ✅`;
 }
 
 /** A guard finding in plain words. subject: "your reply" (the owner's text) or "the suggested reply" (the AI's). */
@@ -151,6 +177,8 @@ function headsUp(issues: Issue[], subject: string, profile: string): string {
 
 // --- The owner desk -------------------------------------------------------------------------------
 
+export type OwnerFyi = "each" | "off";
+
 export interface OwnerDeps {
   store: Store;
   transport: Transport;
@@ -159,10 +187,14 @@ export interface OwnerDeps {
   sendMode: SendMode;
   /** OWNER_WA_NUMBER, already normalised. Undefined: no nudges and no commands. */
   ownerNumber?: string;
+  /** OWNER_FYI: "each" (default) tells the owner about every auto-reply; "off" doesn't. */
+  ownerFyi?: OwnerFyi;
+  autoReply?: AutoReply;
   now: () => Date;
 }
 
-const STATE = { current: "current_item", typing: "typing_for", buttons: "last_buttons" } as const;
+/** typing_items: items the owner tapped Change it / Reply on, most recent last. last_buttons: the latest button IDs. */
+const STATE = { typing: "typing_items", buttons: "last_buttons" } as const;
 
 interface Handled {
   cmd: string;
@@ -183,57 +215,58 @@ export class OwnerDesk {
   }
 
   /**
-   * After a new decision for a conversation. superseded: that conversation's items it replaced.
-   * newItem: the queue item it created (undefined if the reply was sent automatically). Never throws.
+   * After a new decision for a conversation: tell the owner about the new item straight away.
+   * superseded: that conversation's older items it replaced. Never throws.
    */
   async afterDecision(newItem: number | undefined, superseded: number[]): Promise<void> {
-    if (!this.deps.ownerNumber) {
-      if (newItem !== undefined) this.markNudge(newItem, "not_configured");
+    for (const id of superseded) this.removeTyping(id);
+    if (newItem === undefined) return;
+    if (!this.deps.ownerNumber) return this.markNudge(newItem, "not_configured");
+    await this.show(newItem);
+  }
+
+  /** After an auto-reply: a short FYI with no buttons (OWNER_FYI=each). Skipped if the owner's 24h window is closed. */
+  async fyi(customer: { name: string | null; wa_id: string }, topic: string | undefined, questionType: QuestionType, reply: string): Promise<void> {
+    if (!this.deps.ownerNumber || this.deps.ownerFyi === "off") return;
+    // TODO: OWNER_FYI=daily, one summary of the day's auto-replies (it could go in the utility template below).
+    if (!windowOpen(this.deps.store.ownerLastAt(), this.deps.now())) {
+      logLine(this.deps.log, "fyi", { result: "needs_owner_template" });
       return;
     }
-    const current = this.num(STATE.current);
-    if (current !== undefined && superseded.includes(current)) {
-      // The customer wrote again: their newest item takes the old one's place (and a reply being typed follows it).
-      if (this.num(STATE.typing) === current) this.setNum(STATE.typing, newItem);
-      if (newItem === undefined) return this.advance();
-      this.setNum(STATE.current, newItem);
-      return this.show(newItem);
-    }
-    if (newItem === undefined) return;
-    if (this.currentOpen()) return this.markNudge(newItem, "waiting");
-    await this.advance();
-    if (!this.deps.store.queueItem(newItem)?.nudge_status) this.markNudge(newItem, "waiting");
+    const sent = await this.say(formatFyi(firstName(customer), topic, questionType, reply, this.deps.sendMode));
+    logLine(this.deps.log, "fyi", { result: sent ? "sent" : "failed" });
   }
 
   /** A message from the owner: a button tap, a typed 1/2/3, a shortcut, a reply being typed, or anything else. */
   async handle(m: IncomingMessage): Promise<void> {
     const { store, log } = this.deps;
     store.setOwnerLastAt(m.at);
-    store.addOwnerChat("in", m.button ? `[${m.button.title || m.button.id}]` : (m.text ?? `<${m.type} message>`), m.at);
+    store.addOwnerChat("in", m.button ? `[${m.button.title || m.button.id}]` : (m.text ?? `<${m.type} message>`), m.at, undefined, { waMessageId: m.id });
     const handled = await this.route(m);
     logLine(log, "owner_cmd", { cmd: handled.cmd, item: handled.item, result: handled.result });
-    // The current item may not have reached the owner yet (their window was closed, or sending failed).
-    const current = this.currentOpen();
-    if (current && current.nudge_status !== "sent") await this.show(current.id);
-    else if (!current && store.openCount()) await this.advance();
+    await this.catchUp();
   }
 
   private async route(m: IncomingMessage): Promise<Handled> {
+    const { store } = this.deps;
+    // A swipe-reply points at one of our messages, and so at its item and its buttons.
+    const replyTo: OwnerChatRow | undefined = m.contextId ? store.ownerChatByWaId(m.contextId) : undefined;
+
     if (m.button) {
       const parsed = parseButtonId(m.button.id);
       if (!parsed) return this.other("button");
-      return this.act(parsed.action, parsed.item ?? this.num(STATE.current), "button");
+      return this.act(parsed.action, parsed.item ?? store.newestOpen()?.id, "button");
     }
     const text = m.kind === "text" ? (m.text ?? "").trim() : "";
     const digit = /^[1-3]$/.exec(text);
     if (digit) {
-      const id = (JSON.parse(this.deps.store.ownerState(STATE.buttons) ?? "[]") as string[])[Number(digit[0]) - 1];
-      const parsed = id ? parseButtonId(id) : undefined;
-      if (parsed) return this.act(parsed.action, parsed.item, "number");
+      const ids = JSON.parse(replyTo?.buttons ?? store.ownerState(STATE.buttons) ?? "[]") as string[];
+      const parsed = ids[Number(digit[0]) - 1] ? parseButtonId(ids[Number(digit[0]) - 1]) : undefined;
+      if (parsed) return this.act(parsed.action, parsed.item, replyTo ? "swipe_number" : "number");
     }
     const command = text ? parseCommand(text) : undefined;
     if (command?.cmd === "help") {
-      await this.say(helpText(this.business));
+      await this.say(helpText(this.business, this.deps.autoReply ?? "simple"));
       return { cmd: "help", result: "help" };
     }
     if (command?.cmd === "edit") {
@@ -241,28 +274,42 @@ export class OwnerDesk {
     }
     if (command) return this.act(command.cmd === "ok" ? "send" : command.cmd === "skip" ? "ignore" : "force", command.item, "command");
 
-    const typing = this.num(STATE.typing);
-    const typingRow = typing !== undefined ? this.deps.store.queueItem(typing) : undefined;
-    if (typingRow?.status === "open") {
-      if (!text || /^\d$/.test(text)) {
-        // A photo, or a lone digit that matched no button: never send that to a customer by mistake.
-        await this.say(`${text ? "" : `${TEXT_ONLY} `}Type the reply you want to send to ${firstName(typingRow)}.`);
-        return { cmd: "typed_reply", item: typingRow.id, result: "not_text" };
-      }
-      return this.submit(typingRow.id, m.text ?? text, "text");
+    // Swiped onto a message about a customer: the text is for THAT customer.
+    if (replyTo?.item_id != null) {
+      const id = replyTo.item_id;
+      if (!this.typing().includes(id) && APPROVE.test(text)) return this.act("send", id, "swipe");
+      if (!text || /^\d$/.test(text)) return this.askForText(id, "swipe", !text);
+      return this.submit(id, m.text ?? text, "swipe");
+    }
+    // Otherwise: the customer whose Change it / Reply was tapped most recently.
+    const latest = this.typing().at(-1);
+    if (latest !== undefined) {
+      // A photo, or a lone digit that matched no button: never send that to a customer by mistake.
+      if (!text || /^\d$/.test(text)) return this.askForText(latest, "text", !text);
+      return this.submit(latest, m.text ?? text, "text");
     }
     return this.other("text");
   }
 
-  /** Anything that isn't a command: show the current item again, or say nothing is waiting. */
+  /** Anything that isn't a command or a reply. */
   private async other(cmd: string): Promise<Handled> {
-    const current = this.currentOpen();
-    if (current) {
-      await this.show(current.id);
-      return { cmd, item: current.id, result: "reshown" };
+    const { store } = this.deps;
+    if (store.waitingNudges().length) return { cmd, result: "catch_up" }; // catchUp() sends them right after
+    const open = store.openCount();
+    if (open) {
+      await this.say(`You have ${open} customer${open === 1 ? "" : "s"} waiting for an answer. Tap a button under their message, or swipe right on it to reply.`);
+      return { cmd, result: "waiting" };
     }
     await this.say(IDLE);
     return { cmd, result: "idle" };
+  }
+
+  /** Asks again for the reply text (after a photo, or a lone digit that matched no button). */
+  private async askForText(item: number, via: string, photo: boolean): Promise<Handled> {
+    const row = this.deps.store.queueItem(item);
+    if (!row || row.status !== "open") return this.act("change", item, via); // explains it's done
+    await this.say(`${photo ? `${TEXT_ONLY} ` : ""}Type the reply you want to send to ${firstName(row)}.`, row.id);
+    return { cmd: `typed_reply_${via}`, item: row.id, result: "not_text" };
   }
 
   private async act(action: Action, item: number | undefined, via: string): Promise<Handled> {
@@ -274,7 +321,7 @@ export class OwnerDesk {
       return { cmd, item, result: "unknown_item" };
     }
     if (row.status !== "open") {
-      await this.say(ALREADY_DONE);
+      await this.say(this.closedText(row));
       return { cmd, item, result: "closed" };
     }
     const who = firstName(row);
@@ -282,13 +329,13 @@ export class OwnerDesk {
       case "send": {
         if (!row.draft) return this.act("reply", row.id, via);
         const issues = findIssues(row.draft, this.sources(row));
-        if (issues.length) return this.warn(row, row.draft, issues, "the suggested reply", cmd);
+        if (issues.length) return this.warn(row, row.draft, issues, `the suggested reply to ${who}`, cmd);
         return this.sendToCustomer(row, row.draft, "sent", cmd);
       }
       case "change":
       case "reply":
-        this.setNum(STATE.typing, row.id);
-        await this.say(`Type the reply you want to send to ${who}.`);
+        this.addTyping(row.id);
+        await this.say(`Type the reply you want to send to ${who}.`, row.id);
         return { cmd, item: row.id, result: "typing" };
       case "force":
         if (!row.pending_edit) return this.act("change", row.id, via);
@@ -296,10 +343,14 @@ export class OwnerDesk {
       case "ignore":
       case "done":
         store.closeQueueItem(row.id, "skipped", this.deps.now());
-        await this.say(action === "ignore" ? `Okay, ignored. ${who} won't get a reply from me.` : "Okay ✅");
-        await this.afterClosing(row.id);
+        this.removeTyping(row.id);
+        await this.say(action === "ignore" ? `Okay, ignored. ${who} won't get a reply from me.` : `Okay ✅ (${who})`, row.id);
         return { cmd, item: row.id, result: "skipped" };
     }
+  }
+
+  private closedText(row: QueueRow): string {
+    return row.resolution === "superseded" ? `${firstName(row)} sent a newer message, so I've replaced this one.` : ALREADY_DONE;
   }
 
   /** The owner's own reply text: fact checks only (the style checks are for AI drafts). */
@@ -307,12 +358,12 @@ export class OwnerDesk {
     const cmd = `typed_reply_${via}`;
     const row = this.deps.store.queueItem(item);
     if (!row || row.status !== "open") {
-      await this.say(row ? ALREADY_DONE : NOT_FOUND);
+      await this.say(row ? this.closedText(row) : NOT_FOUND);
       return { cmd, item, result: row ? "closed" : "unknown_item" };
     }
-    if (this.num(STATE.typing) === item) this.setNum(STATE.typing, undefined);
+    this.removeTyping(item);
     const issues = findIssues(text, this.sources(row)).filter((i) => FACT_KINDS.includes(i.kind));
-    if (issues.length) return this.warn(row, text, issues, "your reply", cmd);
+    if (issues.length) return this.warn(row, text, issues, `your reply to ${firstName(row)}`, cmd);
     return this.sendToCustomer(row, text, "edited", cmd);
   }
 
@@ -341,32 +392,28 @@ export class OwnerDesk {
     } catch (err) {
       logLine(log, "wa_send", { conv: row.conversation_id, item: row.id, result: "fail", reason: failureReason(err) });
       store.setPendingEdit(row.id, text);
-      await this.sayButtons(`Sorry, sending to ${who} didn't work. Try again in a minute, or reply to ${who} yourself.`, [
-        button("force", row.id, "Try again"),
-        button("ignore", row.id),
-      ], row.id);
+      await this.sayButtons(
+        `Sorry, sending to ${who} didn't work. Try again in a minute, or reply to ${who} yourself.`,
+        [button("force", row.id, "Try again"), button("ignore", row.id)],
+        row.id,
+      );
       return { cmd, item: row.id, result: "send_failed" };
     }
     const now = this.deps.now();
     store.addMessage(row.conversation_id, { role: "business", kind: "text", type: "text", text, at: now, processed: true, sendMode });
     store.addDecision(row.conversation_id, { action: "sent", code: `owner_${resolution}`, bucket: row.bucket ?? undefined }, now);
     store.closeQueueItem(row.id, resolution, now);
-    await this.say(sendMode === "live" ? `Sent to ${who} ✅` : `Test mode: this would have gone to ${who} ✅`);
-    await this.afterClosing(row.id);
+    this.removeTyping(row.id);
+    await this.say(sendMode === "live" ? `Sent to ${who} ✅` : `Test mode: this would have gone to ${who} ✅`, row.id);
     return { cmd, item: row.id, result: resolution };
   }
 
-  /** When the current item is closed, move on to the next one. */
-  private async afterClosing(item: number): Promise<void> {
-    if (this.num(STATE.typing) === item) this.setNum(STATE.typing, undefined);
-    if (this.num(STATE.current) === item) await this.advance();
-  }
-
-  /** Makes the oldest open item current and shows it (nothing open: no current item). */
-  private async advance(): Promise<void> {
-    const next = this.deps.store.oldestOpen();
-    this.setNum(STATE.current, next?.id);
-    if (next) await this.show(next.id);
+  /** Nudges that waited for the owner's window (or failed), oldest first, at most MAX_CATCH_UP at a time. */
+  private async catchUp(): Promise<void> {
+    const waiting = this.deps.store.waitingNudges();
+    for (const row of waiting.slice(0, MAX_CATCH_UP)) await this.show(row.id);
+    const more = waiting.length - MAX_CATCH_UP;
+    if (more > 0) await this.say(`…and ${more} more. Send any message to see the next ones.`);
   }
 
   /** Sends an item's nudge if the owner's 24h window is open; otherwise it waits for the owner's next message. */
@@ -380,14 +427,8 @@ export class OwnerDesk {
     }
     const last = store.messages(row.conversation_id).filter((m) => m.role === "customer").at(-1);
     const lastText = last ? (last.kind === "text" && last.text ? last.text : `<${last.type} message>`) : "";
-    const { body, buttons } = formatNudge(row, lastText, store.openCount() - 1);
+    const { body, buttons } = formatNudge(row, lastText);
     this.markNudge(item, (await this.sayButtons(body, buttons, item)) ? "sent" : "failed");
-  }
-
-  private currentOpen(): QueueRow | undefined {
-    const id = this.num(STATE.current);
-    const row = id !== undefined ? this.deps.store.queueItem(id) : undefined;
-    return row?.status === "open" ? row : undefined;
   }
 
   private sources(row: QueueRow) {
@@ -399,49 +440,60 @@ export class OwnerDesk {
     logLine(this.deps.log, "nudge", { item: id, result: status });
   }
 
-  private num(key: string): number | undefined {
-    const value = this.deps.store.ownerState(key);
-    return value === undefined ? undefined : Number(value);
+  private typing(): number[] {
+    return JSON.parse(this.deps.store.ownerState(STATE.typing) ?? "[]") as number[];
   }
 
-  private setNum(key: string, value: number | undefined): void {
-    this.deps.store.setOwnerState(key, value === undefined ? undefined : String(value));
+  private addTyping(item: number): void {
+    this.deps.store.setOwnerState(STATE.typing, JSON.stringify([...this.typing().filter((i) => i !== item), item]));
   }
 
-  /** A text message to the owner (SEND_MODE applies), kept in owner_chat. Returns false if sending failed. */
+  private removeTyping(item: number): void {
+    const items = this.typing();
+    if (items.includes(item)) this.deps.store.setOwnerState(STATE.typing, JSON.stringify(items.filter((i) => i !== item)));
+  }
+
+  /** A text message to the owner (SEND_MODE applies), kept in owner_chat with its WhatsApp ID. False if sending failed. */
   private async say(text: string, item?: number): Promise<boolean> {
     const { store, transport, log, ownerNumber } = this.deps;
     if (!ownerNumber) return false;
+    let waMessageId: string | undefined;
     try {
-      await transport.sendText(ownerNumber, text);
+      waMessageId = await transport.sendText(ownerNumber, text);
     } catch (err) {
       logLine(log, "owner_reply", { result: "fail", reason: failureReason(err) });
       return false;
     }
-    store.addOwnerChat("out", text, this.deps.now(), item);
+    store.addOwnerChat("out", text, this.deps.now(), item, { waMessageId });
     return true;
   }
 
   /**
    * A message with buttons. If WhatsApp refuses the buttons, the same text goes out with "Reply 1 for Send, ..."
-   * instead. Either way, typing 1 / 2 / 3 then picks these buttons.
+   * instead. Either way, typing 1 / 2 / 3 (or swiping onto this message and typing it) picks these buttons.
    */
-  private async sayButtons(body: string, buttons: Button[], item?: number): Promise<boolean> {
+  private async sayButtons(body: string, buttons: Button[], item: number): Promise<boolean> {
     const { store, transport, log, ownerNumber } = this.deps;
     if (!ownerNumber) return false;
-    const shown = `${body}\n${buttons.map((b) => `[${b.title}]`).join(" ")}`;
-    let sent = false;
+    const ids = buttons.map((b) => b.id);
+    let waMessageId: string | undefined;
+    let shown: string;
     try {
-      await transport.sendButtons(ownerNumber, body, buttons);
-      store.addOwnerChat("out", shown, this.deps.now(), item);
-      sent = true;
+      waMessageId = await transport.sendButtons(ownerNumber, body, buttons);
+      shown = `${body}\n${buttons.map((b) => `[${b.title}]`).join(" ")}`;
     } catch (err) {
       logLine(log, "owner_reply", { kind: "buttons", result: "fail", reason: failureReason(err) });
       const choices = buttons.map((b, i) => `${i + 1} for ${b.title}`);
-      const fallback = `${body}\n\nReply ${choices.length > 1 ? `${choices.slice(0, -1).join(", ")} or ${choices.at(-1)}` : choices[0]}.`;
-      sent = await this.say(fallback, item);
+      shown = `${body}\n\nReply ${choices.length > 1 ? `${choices.slice(0, -1).join(", ")} or ${choices.at(-1)}` : choices[0]}.`;
+      try {
+        waMessageId = await transport.sendText(ownerNumber, shown);
+      } catch (err2) {
+        logLine(log, "owner_reply", { result: "fail", reason: failureReason(err2) });
+        return false;
+      }
     }
-    if (sent) store.setOwnerState(STATE.buttons, JSON.stringify(buttons.map((b) => b.id)));
-    return sent;
+    store.addOwnerChat("out", shown, this.deps.now(), item, { waMessageId, buttons: ids });
+    store.setOwnerState(STATE.buttons, JSON.stringify(ids));
+    return true;
   }
 }

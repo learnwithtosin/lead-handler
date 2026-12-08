@@ -1,7 +1,9 @@
-// What to do with a classify() outcome for a live conversation: send automatically, or queue it for the owner.
-// Auto-send is the narrow case: a ready draft (passed every guard check) that only answers with profile facts,
-// for a customer who wrote in the last 24 hours. Everything else goes to the owner queue.
-import type { Classification, Outcome } from "./classify.js";
+// What to do with a classify() outcome for a live conversation: reply automatically, or queue it for the owner.
+// Auto-reply (AUTO_REPLY=simple) is the narrow case: a simple fact question (price, what's included, location,
+// booking, payment, turnaround, portfolio) answered by a draft that passed every guard check using only profile facts,
+// classified with high confidence, for a customer who wrote in the last 24 hours. Everything else goes to the owner.
+import type { Classification, Outcome, QuestionType } from "./classify.js";
+import { findIssues } from "./guard.js";
 import type { MessageRow, QueueKind } from "./store.js";
 
 /** WhatsApp only allows free-text replies within 24 hours of the customer's last message. */
@@ -100,20 +102,66 @@ export function autoSendBlockers(customerText: string, result: Classification): 
   return RULES.filter((r) => r.customer?.test(customerText) || r.draft?.test(result.draft_reply) || r.result?.(result)).map(({ code, reason }) => ({ code, reason }));
 }
 
+/** AUTO_REPLY: "simple" (default) answers simple fact questions by itself; "off" sends everything to the owner. */
+export type AutoReply = "simple" | "off";
+
+/** Question types a profile can answer on its own. */
+export const SIMPLE_TYPES: QuestionType[] = ["price", "included", "location", "booking", "payment", "turnaround", "portfolio"];
+
+/** Question types that always need the owner, by the AI's reading (the regex RULES above catch them in code too). */
+const OWNER_TYPES: Partial<Record<QuestionType, { code: string; reason: string }>> = {
+  availability: { code: "availability", reason: "It's about dates or availability, which only the owner can confirm." },
+  negotiation: { code: "negotiation", reason: "It's about price negotiation, discounts or payment plans." },
+  complaint: { code: "complaint", reason: "The customer sounds unhappy or is complaining." },
+  custom: { code: "custom", reason: "It's a custom request that isn't in the profile." },
+  opt_out: { code: "opt_out", reason: "The customer asked to stop or isn't interested." },
+};
+
+/**
+ * Why a ready draft isn't a simple question the bot may answer by itself (empty: it is one).
+ * Checks the AI's question_type, simple and confidence, and that every fact in the draft is in the profile alone
+ * (the guard also accepts facts from the conversation; an auto-reply may not).
+ */
+export function simpleBlockers(result: Classification, profile: string): { code: string; reason: string }[] {
+  const out: { code: string; reason: string }[] = [];
+  const ownerType = OWNER_TYPES[result.question_type];
+  if (ownerType) out.push(ownerType);
+  else if (!SIMPLE_TYPES.includes(result.question_type)) {
+    out.push({ code: "not_simple", reason: "It isn't a simple question about prices, packages, location, booking, payment, delivery time or the portfolio." });
+  } else if (!result.simple) {
+    out.push({ code: "not_simple", reason: "The AI wasn't sure the profile fully answers it." });
+  }
+  if (result.confidence !== "high") out.push({ code: "low_confidence", reason: "The AI wasn't confident about this one." });
+  if (findIssues(result.draft_reply, { profile, conversation: "" }).length) {
+    out.push({ code: "not_in_profile", reason: "The reply uses details that aren't in the profile." });
+  }
+  return out;
+}
+
+export interface DecideOptions {
+  autoReply: AutoReply;
+  /** The business profile: an auto-reply's facts must all be in it. */
+  profile: string;
+}
+
 export type Decision =
   | { action: "send"; result: Classification }
   | { action: "queue"; kind: QueueKind; code: string; reason: string; result?: Classification; flags: string[] };
 
 /**
- * send only if: the outcome is ready (so no guard flags), nothing in autoSendBlockers, and the 24-hour window is open.
- * A closed window always queues as "needs_template", whatever the outcome.
+ * send only if: AUTO_REPLY=simple, the outcome is ready (so no guard flags), nothing in autoSendBlockers or
+ * simpleBlockers, and the 24-hour window is open. A closed window always queues as "needs_template", whatever the outcome.
  */
-export function decide(outcome: Outcome, customerText: string, open: boolean): Decision {
+export function decide(outcome: Outcome, customerText: string, open: boolean, options: DecideOptions): Decision {
   let decision: Decision;
   if (outcome.status === "handoff") {
     decision = { action: "queue", kind: "handoff", code: outcome.code, reason: outcome.reason, result: outcome.result, flags: outcome.flags };
   } else {
-    const blockers = autoSendBlockers(customerText, outcome.result);
+    const found = [...autoSendBlockers(customerText, outcome.result), ...simpleBlockers(outcome.result, options.profile)];
+    const blockers = found.filter((b, i) => found.findIndex((c) => c.code === b.code) === i);
+    if (!blockers.length && options.autoReply === "off") {
+      blockers.push({ code: "auto_reply_off", reason: "This is a simple question, but AUTO_REPLY is off. Approve and send it yourself." });
+    }
     decision = blockers.length
       ? { action: "queue", kind: "draft", code: blockers[0].code, reason: blockers.map((b) => b.reason).join(" "), result: outcome.result, flags: [] }
       : { action: "send", result: outcome.result };

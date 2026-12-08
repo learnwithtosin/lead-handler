@@ -2,10 +2,12 @@
 // Runs every samples/*.txt through classify, compares the bucket with its "EXPECTED:" line, prints a table and a score.
 // Compare prompts with: npm run eval -- prompts/classify-v4.md
 // "Today" is fixed (EVAL_TODAY) so results don't change with the day you run it; samples are dated against it.
-// Model-call log lines go to stderr; redirect stdout (> eval-v5.txt) to keep just the report.
+// Model-call log lines go to stderr; redirect stdout (> eval-v6.txt) to keep just the report.
+// The "question" column shows the AI's question_type, with "auto" if AUTO_REPLY=simple would answer it by itself.
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { BUCKETS, classify, DEFAULT_PROMPT, load, restoreNames } from "./classify.js";
+import { autoSendBlockers, simpleBlockers } from "./decide.js";
 import { registerCheck } from "./guard.js";
 import { isoDate, parseToday, takeTodayFlag } from "./timing.js";
 
@@ -28,6 +30,8 @@ interface Row {
   /** Two-way language check: "pidgin: ok/MISSING", "english: ok/PIDGIN LEAK", or "-" with no draft. */
   register: string;
   registerWords: string[];
+  /** The AI's question_type, plus " auto" if AUTO_REPLY=simple would send it by itself (the 24h window aside). */
+  question: string;
   reason?: string;
   draft?: string;
 }
@@ -38,10 +42,11 @@ function printTable(rows: Row[]): void {
   const cols = ["file", "expected", "got", "status"] as const;
   const w = (key: (typeof cols)[number]) => Math.max(key.length, ...rows.map((r) => r[key].length));
   const count = (list: string[]) => (list.length ? String(list.length) : "-");
-  const line = (r: Pick<Row, (typeof cols)[number]>, mark: string, flags: string, register: string) =>
-    `${r.file.padEnd(w("file"))}  ${r.expected.padEnd(w("expected"))}  ${r.got.padEnd(w("got"))}  ${mark}  ${r.status.padEnd(w("status"))}  ${flags.padEnd(11)}  ${register}`;
-  console.log(line({ file: "file", expected: "expected", got: "got", status: "status" }, "  ", "guard flags", "register"));
-  for (const r of rows) console.log(line(r, r.ok ? "✅" : "❌", count(r.flags), r.register));
+  const qw = Math.max("question".length, ...rows.map((r) => r.question.length));
+  const line = (r: Pick<Row, (typeof cols)[number]>, mark: string, flags: string, register: string, question: string) =>
+    `${r.file.padEnd(w("file"))}  ${r.expected.padEnd(w("expected"))}  ${r.got.padEnd(w("got"))}  ${mark}  ${r.status.padEnd(w("status"))}  ${flags.padEnd(11)}  ${question.padEnd(qw)}  ${register}`;
+  console.log(line({ file: "file", expected: "expected", got: "got", status: "status" }, "  ", "guard flags", "register", "question"));
+  for (const r of rows) console.log(line(r, r.ok ? "✅" : "❌", count(r.flags), r.register, r.question));
 }
 
 async function main(): Promise<void> {
@@ -77,6 +82,12 @@ async function main(): Promise<void> {
     const result = outcome.result;
     const draft = result ? restoreNames(result, prepared) : undefined;
     const register = draft ? registerCheck(leadText, draft) : { label: "-", words: [] };
+    // What the lead wrote since the business last did: the burst an auto-reply would answer.
+    const lines = prepared.scrubbed.text.split("\n");
+    const lastBusiness = lines.map((l) => / - Business: /.test(l)).lastIndexOf(true);
+    const burst = lines.slice(lastBusiness + 1).filter((l) => / - Client \d+: /.test(l)).join("\n");
+    const auto = outcome.status === "ready" && !autoSendBlockers(burst, outcome.result).length && !simpleBlockers(outcome.result, profile).length;
+    const question = result ? `${result.question_type}${auto ? " auto" : ""}` : "-";
     rows.push({
       file,
       expected,
@@ -86,6 +97,7 @@ async function main(): Promise<void> {
       flags: outcome.status === "handoff" ? outcome.flags : [],
       register: register.label,
       registerWords: register.words,
+      question,
       reason: outcome.status === "handoff" ? `${outcome.reason}${result ? ` AI's reason: ${result.reason}` : ""}` : result?.reason,
       draft,
     });
@@ -99,7 +111,8 @@ async function main(): Promise<void> {
   printTable(rows);
   const score = rows.filter((r) => r.ok).length;
   const ready = rows.filter((r) => r.status === "ready").length;
-  console.log(`\nScore: ${score}/${files.length} buckets right; ${ready}/${files.length} drafts ready (passed all checks)\n`);
+  const auto = rows.filter((r) => r.question.endsWith(" auto")).length;
+  console.log(`\nScore: ${score}/${files.length} buckets right; ${ready}/${files.length} drafts ready (passed all checks); ${auto} would be auto-replied\n`);
 
   for (const r of rows) {
     console.log(`--- ${r.file} (${r.ok ? "✅" : "❌"} expected ${r.expected}, got ${r.got}, ${r.status})`);

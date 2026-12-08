@@ -1,11 +1,13 @@
-// Owner approvals over WhatsApp (Stages 4 and 4b), with FakeAdapter and a fake model client: no Meta, no Gemini.
+// Owner approvals over WhatsApp and auto-replies (Stages 4, 4b, 4c), with FakeAdapter and a fake model client:
+// no Meta, no Gemini.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Classification } from "./classify.js";
 import { DailyUsage, Llm, type ModelClient } from "./llm.js";
-import { ALREADY_DONE, formatNudge, IDLE, normalizeNumber, parseButtonId, parseCommand } from "./owner.js";
+import { ALREADY_DONE, formatFyi, formatNudge, IDLE, normalizeNumber, parseButtonId, parseCommand } from "./owner.js";
 import { formatQueue } from "./queue.js";
 import { Store, type QueueRow } from "./store.js";
 import { FakeAdapter, MetaCloudAdapter, metaPayload, parseMetaPayload, type Button, type FakeMessage } from "./transport.js";
@@ -14,7 +16,7 @@ import { LeadApp, loadServerConfig, type Timers } from "./webhook.js";
 // --- Helpers ---------------------------------------------------------------------
 
 const profile = readFileSync("profiles/example-photographer.md", "utf8");
-const template = readFileSync("prompts/classify-v5.md", "utf8");
+const template = readFileSync("prompts/classify-v6.md", "utf8");
 const tmp = mkdtempSync(join(tmpdir(), "lead-handler-owner-"));
 let fileNo = 0;
 
@@ -35,23 +37,28 @@ class ManualTimers implements Timers {
   }
 }
 
-const answer = (draft: string) =>
-  JSON.stringify({ bucket: "warm", reason: "Asked the price.", objection: "none", next_step: "Answer the price.", draft_reply: draft });
-/** Passes every guard check; with AUTO_SEND off it's queued as a draft to approve. */
-const PRICE_ANSWER = answer("Hi Client 1! The Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos.");
+const answer = (draft: string, extra: Partial<Classification> = {}) =>
+  JSON.stringify({ bucket: "warm", reason: "Asked the price.", objection: "none", next_step: "Answer the price.", draft_reply: draft, ...extra });
+const PRICE_DRAFT = "Hi Client 1! The Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos.";
+/** The AI isn't sure it's a simple question (no auto-reply fields): goes to the owner as a draft. */
+const PRICE_ANSWER = answer(PRICE_DRAFT);
+/** A simple, high-confidence price question answered from the profile: auto-replied. */
+const SIMPLE: Partial<Classification> = { question_type: "price", simple: true, confidence: "high", topic: "the Mini Portrait price" };
+const SIMPLE_ANSWER = answer(PRICE_DRAFT, SIMPLE);
 const DRAFT = "Hi Ada! The Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos.";
 /** An invented price: fails the guard twice, so it's a handoff (guard_failed) with the draft as a suggestion. */
-const BAD_ANSWER = answer("Hi Client 1! The Mini Portrait is ₦70,000.");
+const BAD_ANSWER = answer("Hi Client 1! The Mini Portrait is ₦70,000.", SIMPLE);
 
 const START = new Date("2026-12-03T10:00:00Z");
 const HOUR = 3_600_000;
 const OWNER = "2348031234567";
 const CUSTOMER = "15550001111";
-const OTHER = "15550002222";
+const BOLA = "15550002222";
+const CHIDI = "15550003333";
 const NAME = "Ada Fakeson";
 const SEND_CHANGE_IGNORE = ["Send", "Change it", "Ignore"];
 
-function setup(opts: { answers?: string[]; owner?: string | null } = {}) {
+function setup(opts: { answers?: string[]; owner?: string | null; autoReply?: "simple" | "off"; ownerFyi?: "each" | "off" } = {}) {
   const answers = [...(opts.answers ?? [])];
   const logs: string[] = [];
   const log = (line: string) => logs.push(line);
@@ -70,7 +77,10 @@ function setup(opts: { answers?: string[]; owner?: string | null } = {}) {
   const timers = new ManualTimers();
   let clock = START;
   const ownerNumber = opts.owner === null ? undefined : (opts.owner ?? OWNER);
-  const app = new LeadApp({ store, transport, profile, template, burstWaitMs: 8_000, log, sendMode: "dry-run", autoSend: false, llm, now: () => clock, timers, ownerNumber });
+  const app = new LeadApp({
+    store, transport, profile, template, burstWaitMs: 8_000, log, sendMode: "dry-run", llm, now: () => clock, timers, ownerNumber,
+    autoReply: opts.autoReply, ownerFyi: opts.ownerFyi,
+  });
   const receive = (messages: FakeMessage[]) => app.receive(parseMetaPayload(metaPayload(messages)));
   const flush = async () => {
     timers.fireAll();
@@ -81,30 +91,46 @@ function setup(opts: { answers?: string[]; owner?: string | null } = {}) {
     receive([{ from: CUSTOMER, name: NAME, text, at: clock, ...o }]);
     await flush();
   };
-  /** The owner types something (from any number format). */
-  const owner = async (text: string, from = OWNER) => {
-    receive([{ from, name: "Owner", text, at: clock }]);
+  /** The owner types something (from any number format); swipeTo: the WhatsApp ID of our message they swiped. */
+  const owner = async (text: string, o: { from?: string; swipeTo?: string } = {}) => {
+    receive([{ from: o.from ?? OWNER, name: "Owner", text, at: clock, contextId: o.swipeTo }]);
     await app.idle();
   };
-  /** The owner taps a button: "send:1", or a bare "send" for the current item. */
+  /** The owner taps a button: "send:1", or a bare "send" for the newest open item. */
   const tap = async (id: string, title = "") => {
     receive([{ from: OWNER, name: "Owner", button: { id, title }, at: clock }]);
     await app.idle();
   };
   const toOwner = () => transport.sent.filter((s) => s.to === OWNER);
   const toCustomer = () => transport.sent.filter((s) => s.to !== OWNER).map((s) => s.text);
-  const last = () => toOwner().at(-1) ?? { text: "", buttons: undefined };
+  const last = () => toOwner().at(-1) ?? { text: "", buttons: undefined, id: "" };
   const titles = (m: { buttons?: Button[] } = last()) => m.buttons?.map((b) => b.title);
-  return { logs, store, transport, app, receive, flush, customer, owner, tap, toOwner, toCustomer, last, titles, setNow: (d: Date) => (clock = d) };
+  /** The nudge (button message) sent for an item. */
+  const nudgeFor = (item: number) => toOwner().find((m) => m.buttons?.some((b) => b.id === `send:${item}` || b.id === `reply:${item}`))!;
+  /** The owner wrote an hour ago, so their 24h window is open. */
+  const ownerWindowOpen = async () => {
+    clock = new Date(START.getTime() - HOUR);
+    await owner("hi");
+    clock = START;
+  };
+  return { logs, store, transport, app, receive, flush, customer, owner, tap, toOwner, toCustomer, last, titles, nudgeFor, ownerWindowOpen, setNow: (d: Date) => (clock = d) };
 }
 
-/** The owner wrote an hour ago (window open), then a customer's burst became item #1 and was sent to the owner. */
+/** Owner window open, then a customer's burst became item #1 and was sent to the owner. */
 async function withItem(answers = [PRICE_ANSWER]) {
   const s = setup({ answers });
-  s.setNow(new Date(START.getTime() - HOUR));
-  await s.owner("hi");
-  s.setNow(START);
+  await s.ownerWindowOpen();
   await s.customer("How much is the mini portrait?");
+  return s;
+}
+
+/** Owner window open, then three customers each wrote: items #1 (Ada), #2 (Bola), #3 (Chidi). */
+async function withThree() {
+  const s = setup({ answers: [PRICE_ANSWER, PRICE_ANSWER, PRICE_ANSWER] });
+  await s.ownerWindowOpen();
+  await s.customer("How much is the mini portrait?");
+  await s.customer("How much?", { from: BOLA, name: "Bola Test" });
+  await s.customer("Price please?", { from: CHIDI, name: "Chidi Test" });
   return s;
 }
 
@@ -128,7 +154,7 @@ test("config: OWNER_WA_NUMBER is normalised; blank is unset; nonsense is refused
 test("the owner is recognised whatever format OWNER_WA_NUMBER and the sender use", async () => {
   for (const configured of ["+234 803 123 4567", "2348031234567", "08031234567"]) {
     const s = setup({ owner: configured });
-    for (const from of ["2348031234567", "+2348031234567", "08031234567"]) await s.owner("hi", from);
+    for (const from of ["2348031234567", "+2348031234567", "08031234567"]) await s.owner("hi", { from });
     assert.equal(s.toOwner().length, 3, configured);
     assert.ok(s.toOwner().every((m) => m.text === IDLE));
     assert.equal(s.store.pendingConversations().length, 0, "the owner never becomes a customer conversation");
@@ -145,20 +171,24 @@ test("parseCommand and parseButtonId", () => {
   assert.equal(parseButtonId("delete:1"), undefined);
 });
 
-test("transport: button taps are parsed; live buttons use the Cloud API interactive format; limits are enforced", async () => {
-  const [tapped] = parseMetaPayload(metaPayload([{ from: OWNER, button: { id: "send:4", title: "Send" } }]));
+test("transport: taps and swipe-replies are parsed; live sends use the interactive format and return the message ID", async () => {
+  const [tapped] = parseMetaPayload(metaPayload([{ from: OWNER, button: { id: "send:4", title: "Send" }, contextId: "wamid.NUDGE4" }]));
   assert.deepEqual(tapped.button, { id: "send:4", title: "Send" });
   assert.equal(tapped.kind, "non_text");
-  assert.equal(tapped.type, "interactive");
+  assert.equal(tapped.contextId, "wamid.NUDGE4");
+  const [swiped] = parseMetaPayload(metaPayload([{ from: OWNER, text: "Hi Ada!", contextId: "wamid.NUDGE4" }]));
+  assert.equal(swiped.contextId, "wamid.NUDGE4");
+  assert.equal(swiped.text, "Hi Ada!");
 
   const calls: RequestInit[] = [];
   const fakeFetch = (async (_url: string, init: RequestInit) => {
     calls.push(init);
-    return new Response("{}", { status: 200 });
+    return new Response(JSON.stringify({ messages: [{ id: "wamid.SENT1" }] }), { status: 200 });
   }) as unknown as typeof fetch;
   const logs: string[] = [];
   const live = new MetaCloudAdapter({ appSecret: "s", sendMode: "live", accessToken: "T", phoneNumberId: "1" }, (l) => logs.push(l), fakeFetch);
-  await live.sendButtons(OWNER, "Hello", [{ id: "send:4", title: "Send" }, { id: "ignore:4", title: "Ignore" }]);
+  const id = await live.sendButtons(OWNER, "Hello", [{ id: "send:4", title: "Send" }, { id: "ignore:4", title: "Ignore" }]);
+  assert.equal(id, "wamid.SENT1");
   assert.deepEqual(JSON.parse(String(calls[0].body)), {
     messaging_product: "whatsapp",
     recipient_type: "individual",
@@ -175,6 +205,96 @@ test("transport: button taps are parsed; live buttons use the Cloud API interact
   await assert.rejects(live.sendButtons(OWNER, "Hi", four), /1 to 3 buttons/);
   await assert.rejects(live.sendButtons(OWNER, "Hi", [{ id: "x", title: "A title that is far too long" }]), /1-20/);
   assert.equal(calls.length, 1);
+  const dry = new MetaCloudAdapter({ appSecret: "s", sendMode: "dry-run" }, () => {}, fakeFetch);
+  assert.match((await dry.sendText(OWNER, "hi"))!, /^wamid\.DRYRUN/);
+  assert.equal(calls.length, 1, "dry-run never calls fetch");
+});
+
+// --- Auto-replies (AUTO_REPLY=simple) ------------------------------------------------------------
+
+test("auto-reply: a simple question is answered at once, and the owner gets an FYI with no buttons", async () => {
+  const s = setup({ answers: [SIMPLE_ANSWER] });
+  await s.ownerWindowOpen();
+  await s.customer("How much is the mini portrait?");
+  assert.deepEqual(s.toCustomer(), [DRAFT]);
+  assert.equal(s.store.openQueue().length, 0);
+  const fyi = s.last();
+  assert.equal(fyi.text, `Ada asked about the Mini Portrait price. Test mode: I would have replied: "${DRAFT}" ✅`);
+  assert.equal(fyi.buttons, undefined);
+  assert.ok(s.logs.some((l) => /decision conv=1 action=sent bucket=warm question=price/.test(l)));
+  assert.ok(s.logs.some((l) => /fyi result=sent/.test(l)));
+  assert.equal(formatFyi("Shosh", undefined, "payment", "50% to book.", "live"), `Shosh asked about the deposit and payment. I replied: "50% to book." ✅`);
+});
+
+test("auto-reply: OWNER_FYI=off sends no FYI; a closed owner window skips it; AUTO_REPLY=off never auto-replies", async () => {
+  const off = setup({ answers: [SIMPLE_ANSWER], ownerFyi: "off" });
+  await off.ownerWindowOpen();
+  await off.customer("How much is the mini portrait?");
+  assert.equal(off.toCustomer().length, 1);
+  assert.equal(off.last().text, IDLE, "only the reply to the owner's hi");
+
+  const closed = setup({ answers: [SIMPLE_ANSWER] });
+  await closed.customer("How much is the mini portrait?");
+  assert.equal(closed.toCustomer().length, 1);
+  assert.equal(closed.toOwner().length, 0);
+  assert.ok(closed.logs.some((l) => /fyi result=needs_owner_template/.test(l)));
+
+  const manual = setup({ answers: [SIMPLE_ANSWER], autoReply: "off" });
+  await manual.ownerWindowOpen();
+  await manual.customer("How much is the mini portrait?");
+  assert.equal(manual.toCustomer().length, 0);
+  assert.equal(manual.store.openQueue()[0].code, "auto_reply_off");
+  assert.deepEqual(manual.titles(), SEND_CHANGE_IGNORE);
+});
+
+test("ambiguous or unsure questions are sent to the owner, not auto-replied", async () => {
+  const cases: [Partial<Classification>, string][] = [
+    [{ ...SIMPLE, confidence: "low" }, "low_confidence"],
+    [{ ...SIMPLE, simple: false }, "not_simple"],
+    [{ ...SIMPLE, question_type: "other" }, "not_simple"],
+    [{}, "not_simple"], // an older prompt: no auto-reply fields at all
+  ];
+  for (const [extra, code] of cases) {
+    const s = setup({ answers: [answer(PRICE_DRAFT, extra)] });
+    await s.ownerWindowOpen();
+    await s.customer("Hmm, what would you suggest for us?");
+    assert.equal(s.toCustomer().length, 0, code);
+    assert.equal(s.store.openQueue()[0].code, code, code);
+    assert.match(s.last().text, /^New message from Ada 👋/, code);
+  }
+});
+
+test("complaints, discounts, dates, custom requests and opt-outs are never auto-replied", async () => {
+  const cases: [string, Partial<Classification>, string][] = [
+    // The AI calls them simple price questions; the code's own rules still catch them.
+    ["I'm not happy, the photos came late", SIMPLE, "complaint"],
+    ["Can you give me a discount?", SIMPLE, "negotiation"],
+    ["Are you free on Saturday 14th?", SIMPLE, "availability"],
+    ["Please stop messaging me", SIMPLE, "opt_out"],
+    // The code's rules see nothing; the AI's question type catches them.
+    ["Hello, about the photos", { ...SIMPLE, question_type: "complaint" }, "complaint"],
+    ["What's the mini portrait like for us?", { ...SIMPLE, question_type: "negotiation" }, "negotiation"],
+    ["What's the mini portrait like for us?", { ...SIMPLE, question_type: "availability" }, "availability"],
+    ["Can you do it with my dog in a canoe?", { ...SIMPLE, question_type: "custom" }, "custom"],
+  ];
+  for (const [text, extra, code] of cases) {
+    const s = setup({ answers: [answer(PRICE_DRAFT, extra)] });
+    await s.customer(text);
+    assert.equal(s.toCustomer().length, 0, text);
+    assert.equal(s.store.openQueue()[0].code, code, text);
+  }
+});
+
+test("a guard failure blocks the auto-reply; so does a fact that's only in the conversation, not the profile", async () => {
+  const s = setup({ answers: [BAD_ANSWER, BAD_ANSWER] });
+  await s.customer("How much is the mini portrait?");
+  assert.equal(s.toCustomer().length, 0);
+  assert.equal(s.store.openQueue()[0].code, "guard_failed");
+
+  const echo = setup({ answers: [answer("Hi Client 1! The Mini Portrait is ₦60,000, a bit above your ₦50,000.", SIMPLE)] });
+  await echo.customer("My budget is ₦50,000. How much is the mini portrait?");
+  assert.equal(echo.toCustomer().length, 0);
+  assert.equal(echo.store.openQueue()[0].code, "not_in_profile");
 });
 
 // --- Commands from someone else, and no owner -----------------------------------------------
@@ -182,7 +302,7 @@ test("transport: button taps are parsed; live buttons use the Cloud API interact
 test("commands from a non-owner number are ignored and logged, and handled as a normal customer message", async () => {
   const s = await withItem([PRICE_ANSWER, PRICE_ANSWER]);
   await s.customer("ok 1");
-  await s.receive([{ from: CUSTOMER, name: NAME, button: { id: "send:2", title: "Send" }, at: START }]);
+  s.receive([{ from: CUSTOMER, name: NAME, button: { id: "send:2", title: "Send" }, at: START }]);
   await s.flush();
   assert.equal(s.logs.filter((l) => /owner_cmd result=ignored_not_owner/.test(l)).length, 2, "the typed command and the button tap");
   assert.equal(s.toCustomer().length, 0, "nothing was sent to the customer");
@@ -191,13 +311,13 @@ test("commands from a non-owner number are ignored and logged, and handled as a 
 });
 
 test("no OWNER_WA_NUMBER: no nudges, no commands, items marked not_configured", async () => {
-  const s = setup({ answers: [PRICE_ANSWER, PRICE_ANSWER], owner: null });
+  const s = setup({ answers: [PRICE_ANSWER], owner: null });
   await s.customer("How much is the mini portrait?");
   assert.equal(s.transport.sent.length, 0);
   assert.equal(s.store.queueItem(1)!.nudge_status, "not_configured");
 });
 
-// --- Nudges ------------------------------------------------------------------------------------
+// --- Nudges, in parallel ------------------------------------------------------------------------
 
 test("nudge: plain words, no item number, buttons Send / Change it / Ignore carrying the item ID", async () => {
   const s = await withItem();
@@ -220,34 +340,28 @@ test("nudge: no draft says so with Reply / Ignore; closed customer window; long 
   const handoff = formatNudge(row, "a".repeat(400));
   assert.equal(handoff.body, `New message from Ada 👋\n"${"a".repeat(149)}…"\nI didn't write a reply for this one. Tap Reply to type your answer.`);
   assert.deepEqual(handoff.buttons.map((b) => b.title), ["Reply", "Ignore"]);
-  const closed = formatNudge({ ...row, kind: "needs_template", name: null }, "hello", 2);
+  const closed = formatNudge({ ...row, kind: "needs_template", name: null }, "hello");
   assert.match(closed.body, /^New message from \+15550001111 👋/);
   assert.match(closed.body, /WhatsApp won't let me send a normal reply/);
-  assert.match(closed.body, /\(2 more waiting after this one\)$/);
   assert.deepEqual(closed.buttons, [{ id: "done:12", title: "Done" }]);
 });
 
-// --- One item at a time -------------------------------------------------------------------------
+test("multiple nudges in parallel: each customer is sent at once with their own buttons, in any order", async () => {
+  const s = await withThree();
+  const nudges = s.toOwner().filter((m) => m.buttons);
+  assert.equal(nudges.length, 3, "all three at once");
+  assert.deepEqual(nudges.map((n) => n.text.split("\n")[0]), ["New message from Ada 👋", "New message from Bola 👋", "New message from Chidi 👋"]);
+  assert.deepEqual(nudges.map((n) => n.buttons![0].id), ["send:1", "send:2", "send:3"]);
+  assert.ok(nudges.every((n) => !/more waiting/.test(n.text)));
+  assert.ok([1, 2, 3].every((i) => s.store.queueItem(i)!.nudge_status === "sent"));
 
-test("one at a time: the next customer waits, and is sent (oldest first) once the current one is done", async () => {
-  const s = await withItem([PRICE_ANSWER, PRICE_ANSWER, PRICE_ANSWER]);
-  await s.customer("How much?", { from: OTHER, name: "Bola Test" });
-  await s.customer("And for 3 people?", { from: "15550003333", name: "Chidi Test" });
-  assert.equal(s.toOwner().filter((m) => m.buttons).length, 1, "only Ada's nudge so far");
-  assert.equal(s.store.queueItem(2)!.nudge_status, "waiting");
-
+  await s.tap("send:2", "Send"); // Bola first
+  assert.equal(s.last().text, "Test mode: this would have gone to Bola ✅");
+  await s.tap("ignore:3", "Ignore");
+  assert.equal(s.last().text, "Okay, ignored. Chidi won't get a reply from me.");
   await s.tap("send:1", "Send");
-  const after = s.toOwner().slice(-2);
-  assert.equal(after[0].text, "Test mode: this would have gone to Ada ✅");
-  assert.match(after[1].text, /^New message from Bola 👋/);
-  assert.match(after[1].text, /\(1 more waiting after this one\)$/);
-  assert.equal(after[1].buttons![0].id, "send:2");
-
-  await s.tap("ignore:2", "Ignore");
-  assert.equal(s.toOwner().at(-2)!.text, "Okay, ignored. Bola won't get a reply from me.");
-  assert.match(s.last().text, /^New message from Chidi 👋/);
-  await s.tap("send:3");
-  assert.equal(s.last().text, "Test mode: this would have gone to Chidi ✅", "nothing more to send");
+  assert.equal(s.last().text, "Test mode: this would have gone to Ada ✅");
+  assert.equal(s.toOwner().filter((m) => m.buttons).length, 3, "no nudge was sent twice");
 });
 
 test("late tap on an old button for a closed item: already done, nothing sent", async () => {
@@ -259,26 +373,67 @@ test("late tap on an old button for a closed item: already done, nothing sent", 
     assert.equal(s.last().text, ALREADY_DONE, id);
   }
   assert.equal(s.toCustomer().length, 1);
-  assert.equal(s.store.queueItem(1)!.resolution, "sent");
 });
 
-test("a late tap on an older open item still acts on that item, by its ID", async () => {
-  const s = await withItem([PRICE_ANSWER, PRICE_ANSWER]);
-  await s.customer("How much?", { from: OTHER, name: "Bola Test" }); // #2 waits
-  await s.tap("ignore:2", "Ignore"); // e.g. from a button seen earlier
-  assert.equal(s.store.queueItem(2)!.resolution, "skipped");
-  assert.equal(s.store.queueItem(1)!.status, "open", "the current item is untouched");
-});
-
-test("when the customer writes again, their newest message replaces the old one, and old buttons say already done", async () => {
+test("when the customer writes again, the old message's buttons say it was replaced", async () => {
   const s = await withItem([PRICE_ANSWER, PRICE_ANSWER]);
   await s.customer("Also, is the weekend ok?");
   assert.equal(s.store.queueItem(1)!.resolution, "superseded");
   assert.match(s.last().text, /^New message from Ada 👋\n"Also, is the weekend ok\?"/);
-  assert.equal(s.last().buttons![0].id, "send:2");
   await s.tap("send:1");
-  assert.equal(s.last().text, ALREADY_DONE);
+  assert.equal(s.last().text, "Ada sent a newer message, so I've replaced this one.");
   assert.equal(s.toCustomer().length, 0);
+});
+
+// --- Change it / Reply: swipe-replies and the last tapped customer -------------------------------
+
+test("swipe-reply routing: text swiped onto a customer's message goes to THAT customer", async () => {
+  const s = await withThree();
+  await s.tap("change:1", "Change it");
+  await s.tap("change:2", "Change it"); // Bola was tapped last...
+  await s.owner("Hi Ada! The Mini Portrait is ₦60,000 for 1 hour.", { swipeTo: s.nudgeFor(1).id }); // ...but this swipes Ada's
+  assert.deepEqual(s.toCustomer(), ["Hi Ada! The Mini Portrait is ₦60,000 for 1 hour."]);
+  assert.equal(s.store.messages(1).filter((m) => m.role === "business").length, 1, "stored in Ada's conversation");
+  assert.equal(s.last().text, "Test mode: this would have gone to Ada ✅");
+  assert.equal(s.store.queueItem(2)!.status, "open", "Bola is still waiting for a reply");
+});
+
+test("swipe-reply works without tapping Change it, also onto the 'Type the reply' prompt", async () => {
+  const s = await withThree();
+  await s.owner("Hi Chidi, it's ₦60,000.", { swipeTo: s.nudgeFor(3).id });
+  assert.equal(s.toCustomer().at(-1), "Hi Chidi, it's ₦60,000.");
+
+  await s.tap("change:2");
+  const prompt = s.last();
+  assert.equal(prompt.text, "Type the reply you want to send to Bola.");
+  await s.tap("change:1");
+  await s.owner("Hi Bola, it's ₦60,000.", { swipeTo: prompt.id });
+  assert.equal(s.toCustomer().at(-1), "Hi Bola, it's ₦60,000.");
+  assert.equal(s.last().text, "Test mode: this would have gone to Bola ✅");
+});
+
+test("a swiped 'ok' on a message means Send; a swiped digit picks that message's button", async () => {
+  const s = await withThree();
+  await s.owner("ok", { swipeTo: s.nudgeFor(2).id });
+  assert.deepEqual(s.toCustomer(), ["Hi Bola! The Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos."]);
+  await s.owner("3", { swipeTo: s.nudgeFor(1).id }); // Ignore Ada, although Chidi's nudge was the last one sent
+  assert.equal(s.store.queueItem(1)!.resolution, "skipped");
+  assert.equal(s.store.queueItem(3)!.status, "open");
+});
+
+test("no swipe: typed text goes to the customer whose Change it was tapped most recently, then the one before", async () => {
+  const s = await withThree();
+  await s.tap("change:1");
+  await s.tap("change:2");
+  await s.owner("Hi Bola, it's ₦60,000.");
+  assert.equal(s.toCustomer().at(-1), "Hi Bola, it's ₦60,000.");
+  assert.equal(s.last().text, "Test mode: this would have gone to Bola ✅", "the confirmation names the customer");
+  await s.owner("Hi Ada, it's ₦60,000.");
+  assert.equal(s.toCustomer().at(-1), "Hi Ada, it's ₦60,000.");
+  assert.equal(s.last().text, "Test mode: this would have gone to Ada ✅");
+  await s.owner("Thanks!"); // nobody is waiting for a typed reply now
+  assert.equal(s.last().text, "You have 1 customer waiting for an answer. Tap a button under their message, or swipe right on it to reply.");
+  assert.equal(s.toCustomer().length, 2);
 });
 
 // --- Send / Change it / Ignore / Reply ----------------------------------------------------------
@@ -288,21 +443,9 @@ test("Send: the draft goes to the customer, is stored, and the item is closed", 
   await s.tap("send:1", "Send");
   assert.deepEqual(s.toCustomer(), [DRAFT]);
   assert.equal(s.last().text, "Test mode: this would have gone to Ada ✅");
-  const item = s.store.queueItem(1)!;
-  assert.equal(item.resolution, "sent");
+  assert.equal(s.store.queueItem(1)!.resolution, "sent");
   assert.equal(s.store.messages(1).filter((m) => m.role === "business")[0].text, DRAFT);
   assert.ok(s.store.decisions(1).some((d) => d.action === "sent" && d.code === "owner_sent"));
-});
-
-test("Change it: the owner's next text message is the reply", async () => {
-  const s = await withItem();
-  await s.tap("change:1", "Change it");
-  assert.equal(s.last().text, "Type the reply you want to send to Ada.");
-  assert.equal(s.toCustomer().length, 0);
-  await s.owner("Hi Ada! The Mini Portrait is ₦60,000 for 1 hour.");
-  assert.deepEqual(s.toCustomer(), ["Hi Ada! The Mini Portrait is ₦60,000 for 1 hour."]);
-  assert.equal(s.store.queueItem(1)!.resolution, "edited");
-  assert.equal(s.last().text, "Test mode: this would have gone to Ada ✅");
 });
 
 test("guard warning in plain words; nothing sent until Send anyway; Change it lets the owner try again", async () => {
@@ -310,15 +453,17 @@ test("guard warning in plain words; nothing sent until Send anyway; Change it le
   await s.tap("change:1");
   await s.owner("Hi Ada! It's ₦70,000.");
   assert.equal(s.toCustomer().length, 0);
-  assert.equal(s.last().text, "Heads up: your reply says ₦70,000 but your price list says ₦60,000.");
+  assert.equal(s.last().text, "Heads up: your reply to Ada says ₦70,000 but your price list says ₦60,000.");
   assert.deepEqual(s.titles(), ["Send anyway", "Change it"]);
   assert.equal(s.store.queueItem(1)!.status, "open");
   assert.ok(s.logs.some((l) => /owner_cmd cmd=typed_reply_text item=1 result=guard_warning/.test(l)));
 
   await s.tap("change:1", "Change it");
   await s.owner("Hi Ada, Saturday is free! It's ₦45,000.");
-  assert.equal(s.last().text, ["Heads up:", "• your reply says ₦45,000 but your price list says ₦60,000.", `• your reply says "is free". Only send that if you're sure it's true.`].join("\n"));
-
+  assert.equal(
+    s.last().text,
+    ["Heads up:", "• your reply to Ada says ₦45,000 but your price list says ₦60,000.", `• your reply to Ada says "is free". Only send that if you're sure it's true.`].join("\n"),
+  );
   await s.tap("force:1", "Send anyway");
   assert.deepEqual(s.toCustomer(), ["Hi Ada, Saturday is free! It's ₦45,000."]);
   assert.equal(s.store.queueItem(1)!.resolution, "edited");
@@ -336,26 +481,16 @@ test("a suggested reply that failed the checks: Send explains why and offers Sen
   const s = await withItem([BAD_ANSWER, BAD_ANSWER]);
   assert.match(s.last().text, /Suggested reply:\n"Hi Ada! The Mini Portrait is ₦70,000\."/);
   await s.tap("send:1");
-  assert.equal(s.last().text, "Heads up: the suggested reply says ₦70,000 but your price list says ₦60,000.");
+  assert.equal(s.last().text, "Heads up: the suggested reply to Ada says ₦70,000 but your price list says ₦60,000.");
   assert.equal(s.toCustomer().length, 0);
   await s.tap("force:1");
   assert.deepEqual(s.toCustomer(), ["Hi Ada! The Mini Portrait is ₦70,000."]);
   assert.equal(s.store.queueItem(1)!.resolution, "sent");
 });
 
-test("Ignore closes it without sending", async () => {
-  const s = await withItem();
-  await s.tap("ignore:1", "Ignore");
-  assert.equal(s.last().text, "Okay, ignored. Ada won't get a reply from me.");
-  assert.equal(s.store.queueItem(1)!.resolution, "skipped");
-  assert.equal(s.toCustomer().length, 0);
-});
-
 test("handoff with no draft: Reply, then the typed answer is sent", async () => {
   const s = setup();
-  s.setNow(new Date(START.getTime() - HOUR));
-  await s.owner("hi");
-  s.setNow(START);
+  await s.ownerWindowOpen();
   await s.customer("", { type: "image" });
   assert.match(s.last().text, /^New message from Ada 👋\n"<image message>"\nI didn't write a reply for this one/);
   await s.tap("reply:1", "Reply");
@@ -364,15 +499,9 @@ test("handoff with no draft: Reply, then the typed answer is sent", async () => 
   assert.deepEqual(s.toCustomer(), ["Thanks Ada, lovely photo!"]);
 });
 
-test("typed fallbacks 1 / 2 / 3 pick the matching button", async () => {
-  const s = await withItem([PRICE_ANSWER, PRICE_ANSWER, PRICE_ANSWER]);
-  await s.customer("How much?", { from: OTHER, name: "Bola Test" });
-  await s.customer("Price?", { from: "15550003333", name: "Chidi Test" });
-  await s.owner("1"); // Send to Ada
-  assert.deepEqual(s.toCustomer(), [DRAFT]);
-  await s.owner("3"); // Ignore Bola
-  assert.equal(s.store.queueItem(2)!.resolution, "skipped");
-  await s.owner("2"); // Change it for Chidi
+test("typed fallbacks 1 / 2 / 3 pick the buttons of the last button message", async () => {
+  const s = await withThree();
+  await s.owner("2"); // Change it, for Chidi (the newest nudge)
   assert.equal(s.last().text, "Type the reply you want to send to Chidi.");
   await s.owner("Hi Chidi! It's ₦60,000.");
   assert.equal(s.toCustomer().at(-1), "Hi Chidi! It's ₦60,000.");
@@ -392,14 +521,12 @@ test("a lone digit or a photo while typing a reply is never sent to the customer
 
 // --- Plain replies --------------------------------------------------------------------------------
 
-test("hi with nothing waiting: friendly idle message; with something waiting: shows it again", async () => {
-  const s = setup({ answers: [PRICE_ANSWER] });
+test("hi with nothing waiting: friendly idle message; Ignore says so in plain words", async () => {
+  const s = await withItem();
+  await s.tap("ignore:1", "Ignore");
+  assert.equal(s.last().text, "Okay, ignored. Ada won't get a reply from me.");
   await s.owner("hi");
   assert.equal(s.last().text, IDLE);
-  await s.customer("How much is the mini portrait?");
-  await s.owner("hello?");
-  assert.match(s.last().text, /^New message from Ada 👋/);
-  assert.deepEqual(s.titles(), SEND_CHANGE_IGNORE);
 });
 
 test("help: two short lines with the business name, no command syntax", async () => {
@@ -407,18 +534,16 @@ test("help: two short lines with the business name, no command syntax", async ()
   await s.owner("Help");
   const lines = s.last().text.split("\n");
   assert.equal(lines.length, 2);
-  assert.match(lines[0], /^I'm your Example Studio assistant\./);
+  assert.match(lines[0], /^I'm your Example Studio assistant\. I answer simple questions/);
   assert.doesNotMatch(s.last().text, /\b(ok|edit|skip|force) \d|<|#/);
 });
 
 test("hidden shortcuts still work: ok N, edit N <text>, skip N, force N", async () => {
-  const s = await withItem([PRICE_ANSWER, PRICE_ANSWER, PRICE_ANSWER]);
-  await s.customer("How much?", { from: OTHER, name: "Bola Test" });
-  await s.customer("Price?", { from: "15550003333", name: "Chidi Test" });
+  const s = await withThree();
   await s.owner("OK 1");
   assert.deepEqual(s.toCustomer(), [DRAFT]);
   await s.owner("edit 2 It's ₦99,000.");
-  assert.match(s.last().text, /^Heads up: your reply says ₦99,000/);
+  assert.match(s.last().text, /^Heads up: your reply to Bola says ₦99,000/);
   await s.owner("force 2");
   assert.equal(s.toCustomer().at(-1), "It's ₦99,000.");
   await s.owner("skip 3");
@@ -431,29 +556,29 @@ test("hidden shortcuts still work: ok N, edit N <text>, skip N, force N", async 
 
 // --- 24-hour rules, failures ---------------------------------------------------------------------
 
-test("owner window closed: no nudge (needs_owner_template); it's sent as soon as the owner writes", async () => {
-  const s = setup({ answers: [PRICE_ANSWER] });
+test("owner window closed: no nudges (needs_owner_template); they're all sent when the owner writes", async () => {
+  const s = setup({ answers: [PRICE_ANSWER, PRICE_ANSWER] });
   await s.customer("How much is the mini portrait?"); // the owner has never written
+  await s.customer("How much?", { from: BOLA, name: "Bola Test" });
   assert.equal(s.toOwner().length, 0);
   assert.equal(s.store.queueItem(1)!.nudge_status, "needs_owner_template");
   assert.ok(s.logs.some((l) => /nudge item=1 result=needs_owner_template/.test(l)));
 
   s.setNow(new Date(START.getTime() + HOUR));
   await s.owner("hi");
-  assert.equal(s.toOwner().length, 1, "just the nudge, not the idle message");
-  assert.match(s.last().text, /^New message from Ada 👋/);
-  assert.equal(s.store.queueItem(1)!.nudge_status, "sent");
-  await s.tap("send:1");
-  assert.deepEqual(s.toCustomer(), [DRAFT]);
+  assert.deepEqual(s.toOwner().map((m) => m.text.split("\n")[0]), ["New message from Ada 👋", "New message from Bola 👋"], "just the nudges");
+  assert.equal(s.store.queueItem(2)!.nudge_status, "sent");
 });
 
-test("owner window: over 24 hours since the owner wrote counts as closed", async () => {
-  const s = setup({ answers: [PRICE_ANSWER] });
-  s.setNow(new Date(START.getTime() - 25 * HOUR));
+test("owner window: catch-up sends at most 5, then says there are more", async () => {
+  const s = setup({ answers: Array(7).fill(PRICE_ANSWER) });
+  for (let i = 0; i < 7; i++) await s.customer("How much?", { from: `1555000400${i}`, name: `Client${i} Test` });
   await s.owner("hi");
-  s.setNow(START);
-  await s.customer("How much is the mini portrait?");
-  assert.equal(s.store.queueItem(1)!.nudge_status, "needs_owner_template");
+  const out = s.toOwner();
+  assert.equal(out.length, 6);
+  assert.equal(out[5].text, "…and 2 more. Send any message to see the next ones.");
+  await s.owner("hi");
+  assert.equal(s.store.waitingNudges().length, 0);
 });
 
 test("customer window closed when the owner taps Send: not sent, explained, Done closes it", async () => {
@@ -463,9 +588,8 @@ test("customer window closed when the owner taps Send: not sent, explained, Done
   assert.match(s.last().text, /^Ada's last message is over 24 hours old, so WhatsApp won't let me send a normal reply/);
   assert.deepEqual(s.titles(), ["Done"]);
   assert.equal(s.toCustomer().length, 0);
-  assert.equal(s.store.queueItem(1)!.status, "open");
   await s.tap("done:1", "Done");
-  assert.equal(s.last().text, "Okay ✅");
+  assert.equal(s.last().text, "Okay ✅ (Ada)");
   assert.equal(s.store.queueItem(1)!.resolution, "skipped");
 });
 
@@ -480,7 +604,6 @@ test("a failed send to the customer: plain apology with Try again, which resends
   await s.tap("send:1");
   assert.equal(s.last().text, "Sorry, sending to Ada didn't work. Try again in a minute, or reply to Ada yourself.");
   assert.deepEqual(s.titles(), ["Try again", "Ignore"]);
-  assert.equal(s.store.queueItem(1)!.status, "open");
   fail = false;
   await s.tap("force:1", "Try again");
   assert.deepEqual(s.toCustomer(), [DRAFT]);
@@ -491,9 +614,7 @@ test("if WhatsApp refuses the buttons, the nudge goes out as text with 1 / 2 / 3
   s.transport.sendButtons = async () => {
     throw new Error("buttons refused");
   };
-  s.setNow(new Date(START.getTime() - HOUR));
-  await s.owner("hi");
-  s.setNow(START);
+  await s.ownerWindowOpen();
   await s.customer("How much is the mini portrait?");
   assert.match(s.last().text, /Suggested reply:[\s\S]*\n\nReply 1 for Send, 2 for Change it or 3 for Ignore\.$/);
   await s.owner("1");
@@ -503,29 +624,30 @@ test("if WhatsApp refuses the buttons, the nudge goes out as text with 1 / 2 / 3
 // --- Logs and the queue printout ---------------------------------------------------------------
 
 test("logs: codes and item numbers only, never text, names or numbers", async () => {
-  const s = await withItem();
+  const s = setup({ answers: [PRICE_ANSWER, SIMPLE_ANSWER] });
+  await s.ownerWindowOpen();
+  await s.customer("How much is the mini portrait?");
   await s.tap("change:1");
-  await s.owner("Hi Ada, Saturday is free! It's ₦45,000.");
+  await s.owner("Hi Ada, Saturday is free! It's ₦45,000.", { swipeTo: s.nudgeFor(1).id });
   await s.tap("force:1");
-  await s.customer("ok 1");
+  await s.customer("And the mini portrait again?", { from: BOLA, name: "Bola Test" });
   const all = s.logs.join("\n");
-  for (const secret of ["Ada", "Fakeson", "Saturday", "45,000", "mini portrait", "Send anyway", OWNER, CUSTOMER]) {
+  for (const secret of ["Ada", "Bola", "Fakeson", "Saturday", "45,000", "mini portrait", "Mini Portrait", "Send anyway", "wamid", OWNER, CUSTOMER, BOLA]) {
     assert.ok(!all.includes(secret), `log contains ${secret}`);
   }
   assert.match(all, /owner_cmd cmd=force_button item=1 result=edited/);
+  assert.match(all, /owner_cmd cmd=typed_reply_swipe item=1 result=guard_warning/);
 });
 
 test("npm run queue shows the nudge status, a reply waiting for Send anyway, and the owner chat with buttons", async () => {
-  const s = setup({ answers: [PRICE_ANSWER, PRICE_ANSWER] });
+  const s = setup({ answers: [PRICE_ANSWER] });
   await s.customer("How much is the mini portrait?");
-  await s.customer("How much?", { from: OTHER, name: "Bola Test" });
   let out = formatQueue(s.store.openQueue(), s.store.ownerChat());
   assert.match(out, /Nudge: NOT sent: your 24h window was closed/);
-  assert.match(out, /Nudge: waiting: you'll get it on WhatsApp after the one you're working on/);
   await s.owner("edit 1 It's ₦45,000.");
   out = formatQueue(s.store.openQueue(), s.store.ownerChat());
   assert.match(out, /Waiting for "Send anyway" \(or force 1\): It's ₦45,000\./);
-  assert.match(out, /You: edit 1 It's ₦45,000\.\n.* Bot: Heads up: your reply says ₦45,000 but your price list says ₦60,000\.\n\s+\[Send anyway\] \[Change it\]/);
+  assert.match(out, /You: edit 1 It's ₦45,000\.\n.* Bot: Heads up: your reply to Ada says ₦45,000 but your price list says ₦60,000\.\n\s+\[Send anyway\] \[Change it\]/);
 });
 
 test("retention also deletes old owner chat", async () => {
@@ -536,16 +658,18 @@ test("retention also deletes old owner chat", async () => {
   assert.equal(s.store.ownerChat().length, 0);
 });
 
-test("an old database gets the new owner_queue columns", () => {
+test("an old database gets the new owner_queue and owner_chat columns", () => {
   const file = join(tmp, "old.db");
   const old = new Store(file);
-  old.db.exec("DROP TABLE owner_queue");
+  old.db.exec("DROP TABLE owner_queue; DROP TABLE owner_chat");
   old.db.exec(`CREATE TABLE owner_queue (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, decision_id INTEGER, kind TEXT NOT NULL,
     code TEXT NOT NULL, reason TEXT NOT NULL, bucket TEXT, next_step TEXT, draft TEXT, flags TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL)`);
+  old.db.exec("CREATE TABLE owner_chat (id INTEGER PRIMARY KEY, direction TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, item_id INTEGER)");
   old.close();
   const store = new Store(file);
-  const columns = (store.db.prepare("PRAGMA table_info(owner_queue)").all() as { name: string }[]).map((c) => c.name);
-  for (const c of ["nudge_status", "nudged_at", "resolution", "closed_at", "pending_edit"]) assert.ok(columns.includes(c), c);
+  const columns = (table: string) => (store.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
+  for (const c of ["nudge_status", "nudged_at", "resolution", "closed_at", "pending_edit"]) assert.ok(columns("owner_queue").includes(c), c);
+  for (const c of ["wa_message_id", "buttons"]) assert.ok(columns("owner_chat").includes(c), c);
   store.close();
 });

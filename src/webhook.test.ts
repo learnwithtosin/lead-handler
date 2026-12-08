@@ -38,8 +38,20 @@ class ManualTimers implements Timers {
   }
 }
 
+/** By default the AI calls it a simple, high-confidence price question; the code's own rules still get a say. */
 const answer = (draft: string, extra: Partial<Classification> = {}) =>
-  JSON.stringify({ bucket: "warm", reason: "Asked the price.", objection: "none", next_step: "Answer the price.", draft_reply: draft, ...extra });
+  JSON.stringify({
+    bucket: "warm",
+    reason: "Asked the price.",
+    objection: "none",
+    next_step: "Answer the price.",
+    draft_reply: draft,
+    question_type: "price",
+    simple: true,
+    confidence: "high",
+    topic: "the Mini Portrait price",
+    ...extra,
+  });
 /** Passes every guard check and only uses profile facts. */
 const PRICE_ANSWER = answer("Hi Client 1! The Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos.");
 
@@ -47,7 +59,7 @@ const START = new Date("2026-12-03T10:00:00Z");
 const CUSTOMER = "15550001111";
 const NAME = "Ada Fakeson";
 
-function setup(answers: (string | Error | ((prompt: string) => string))[] = [], autoSend = true) {
+function setup(answers: (string | Error | ((prompt: string) => string))[] = [], autoReply: "simple" | "off" = "simple") {
   const logs: string[] = [];
   const log = (line: string) => logs.push(line);
   const prompts: string[] = [];
@@ -66,7 +78,7 @@ function setup(answers: (string | Error | ((prompt: string) => string))[] = [], 
   const transport = new FakeAdapter();
   const timers = new ManualTimers();
   let clock = START;
-  const app = new LeadApp({ store, transport, profile, template, burstWaitMs: 8_000, log, sendMode: "dry-run", autoSend, llm, now: () => clock, timers });
+  const app = new LeadApp({ store, transport, profile, template, burstWaitMs: 8_000, log, sendMode: "dry-run", autoReply, llm, now: () => clock, timers });
   const receive = (messages: FakeMessage[]) => app.receive(parseMetaPayload(metaPayload(messages)));
   /** Lets every waiting burst finish, then waits for processing. */
   const flush = async () => {
@@ -232,7 +244,7 @@ test("auto-send: a ready draft that only answers with profile facts is sent (dry
   const s = setup([PRICE_ANSWER]);
   s.receive([say("How much is the mini portrait?")]);
   await s.flush();
-  assert.deepEqual(s.transport.sent, [{ to: CUSTOMER, text: "Hi Ada! The Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos." }]);
+  assert.deepEqual(s.transport.sent.map(({ to, text }) => ({ to, text })), [{ to: CUSTOMER, text: "Hi Ada! The Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos." }]);
   const business = s.store.messages(1).filter((m) => m.role === "business");
   assert.equal(business.length, 1);
   assert.equal(business[0].send_mode, "dry-run");
@@ -250,13 +262,13 @@ test("the next burst sees the earlier auto-reply as a Business turn", async () =
   assert.match(s.prompts[1], / - Business: Hi Client 1! The Mini Portrait is ₦60,000/);
 });
 
-test("AUTO_SEND=false: a draft that could be sent goes to the owner queue instead", async () => {
-  const s = setup([PRICE_ANSWER], false);
+test("AUTO_REPLY=off: a simple question goes to the owner queue instead", async () => {
+  const s = setup([PRICE_ANSWER], "off");
   s.receive([say("How much is the mini portrait?")]);
   await s.flush();
   assert.equal(s.transport.sent.length, 0);
   const [item] = s.store.openQueue();
-  assert.equal(`${item.kind}:${item.code}`, "draft:auto_send_off");
+  assert.equal(`${item.kind}:${item.code}`, "draft:auto_reply_off");
   assert.equal(item.draft, "Hi Ada! The Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos.");
 });
 
@@ -353,7 +365,7 @@ test("24h rule: a ready draft for a customer who last wrote over 24h ago is queu
 test("24h rule applies to handoffs too", () => {
   const handoff = { status: "handoff" as const, code: "busy", reason: "Busy.", flags: [] };
   assert.deepEqual(
-    [decide(handoff, "", true).action, decide(handoff, "", false)],
+    [decide(handoff, "", true, { autoReply: "simple", profile }).action, decide(handoff, "", false, { autoReply: "simple", profile })],
     ["queue", { action: "queue", kind: "needs_template", code: "busy", reason: "The customer's last message is over 24 hours old, so WhatsApp only allows a template message. Busy.", result: undefined, flags: [] }],
   );
 });
@@ -442,7 +454,8 @@ test("server config: defaults, required secrets, live needs Meta credentials", (
     accessToken: undefined,
     phoneNumberId: undefined,
     sendMode: "dry-run",
-    autoSend: false,
+    autoReply: "simple",
+    ownerFyi: "each",
     burstWaitMs: 8_000,
     retentionDays: 30,
     port: 3000,
@@ -453,8 +466,12 @@ test("server config: defaults, required secrets, live needs Meta credentials", (
   assert.throws(() => loadServerConfig({ ...base, SEND_MODE: "loud" }), /dry-run or live/);
   assert.equal(loadServerConfig({ ...base, BURST_WAIT_SECONDS: "0" }).burstWaitMs, 0);
   assert.throws(() => loadServerConfig({ ...base, RETENTION_DAYS: "0" }), /RETENTION_DAYS/);
-  assert.equal(loadServerConfig({ ...base, AUTO_SEND: "true" }).autoSend, true);
-  assert.throws(() => loadServerConfig({ ...base, AUTO_SEND: "yes" }), /AUTO_SEND/);
+  assert.equal(loadServerConfig({ ...base, AUTO_REPLY: "OFF" }).autoReply, "off");
+  assert.throws(() => loadServerConfig({ ...base, AUTO_REPLY: "yes" }), /AUTO_REPLY in .env must be simple or off/);
+  assert.equal(loadServerConfig({ ...base, OWNER_FYI: "off" }).ownerFyi, "off");
+  assert.throws(() => loadServerConfig({ ...base, OWNER_FYI: "daily" }), /OWNER_FYI/);
+  // An old .env with AUTO_SEND stops with a clear message instead of silently changing what gets sent.
+  assert.throws(() => loadServerConfig({ ...base, AUTO_SEND: "false" }), /AUTO_SEND was replaced by AUTO_REPLY/);
 });
 
 test("renderTurns: one line per turn, names can't break the format", () => {

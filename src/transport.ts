@@ -19,6 +19,8 @@ export interface IncomingMessage {
   type: string;
   /** A tap on one of our reply buttons (only the owner gets buttons). kind is "non_text". */
   button?: { id: string; title: string };
+  /** A swipe-reply (or a button tap): the WhatsApp ID of our message it answers. */
+  contextId?: string;
 }
 
 /** A WhatsApp reply button. id comes back when it's tapped (max 256 chars); title is shown (max 20 chars). */
@@ -37,9 +39,10 @@ export interface Transport {
   verifySignature(rawBody: Buffer, header: string | undefined): boolean;
   /** Customer messages in a webhook body. Status updates (sent, delivered, read) are ignored. */
   parseIncoming(body: unknown): IncomingMessage[];
-  sendText(to: string, text: string): Promise<void>;
-  /** A message with up to 3 reply buttons (Cloud API interactive "button"). */
-  sendButtons(to: string, body: string, buttons: Button[]): Promise<void>;
+  /** Returns the sent message's WhatsApp ID (dry-run: a made-up one), so a later swipe-reply can be matched to it. */
+  sendText(to: string, text: string): Promise<string | undefined>;
+  /** A message with up to 3 reply buttons (Cloud API interactive "button"). Returns its WhatsApp ID. */
+  sendButtons(to: string, body: string, buttons: Button[]): Promise<string | undefined>;
 }
 
 function checkButtons(body: string, buttons: Button[]): void {
@@ -99,6 +102,7 @@ export function parseMetaPayload(body: unknown): IncomingMessage[] {
           text,
           type: typeof m.type === "string" && /^[a-z_]{1,20}$/.test(m.type) ? m.type : "unknown",
           ...(button ? { button } : {}),
+          ...(typeof m.context?.id === "string" && m.context.id.length <= 256 ? { contextId: m.context.id } : {}),
         });
       }
       // value.statuses (sent/delivered/read receipts) are ignored for now.
@@ -115,6 +119,8 @@ export interface FakeMessage {
   type?: string;
   /** A reply-button tap (type "interactive"). */
   button?: Button;
+  /** A swipe-reply to this message ID. */
+  contextId?: string;
   id?: string;
   at?: Date;
 }
@@ -147,6 +153,7 @@ export function metaPayload(messages: FakeMessage[], phoneNumberId = "0000000000
                   timestamp: String(Math.floor((m.at ?? new Date()).getTime() / 1000)),
                   type,
                   ...content,
+                  ...(m.contextId ? { context: { from: "15550000000", id: m.contextId } } : {}),
                 };
               }),
             },
@@ -183,23 +190,23 @@ export class MetaCloudAdapter implements Transport {
     return parseMetaPayload(body);
   }
 
-  async sendText(to: string, text: string): Promise<void> {
-    await this.send(to, text.length, { type: "text", text: { preview_url: false, body: text } });
+  async sendText(to: string, text: string): Promise<string | undefined> {
+    return this.send(to, text.length, { type: "text", text: { preview_url: false, body: text } });
   }
 
-  async sendButtons(to: string, body: string, buttons: Button[]): Promise<void> {
+  async sendButtons(to: string, body: string, buttons: Button[]): Promise<string | undefined> {
     checkButtons(body, buttons);
-    await this.send(to, body.length, {
+    return this.send(to, body.length, {
       type: "interactive",
       interactive: { type: "button", body: { text: body }, action: { buttons: buttons.map((b) => ({ type: "reply", reply: { id: b.id, title: b.title } })) } },
     }, buttons.length);
   }
 
-  private async send(to: string, length: number, message: Record<string, unknown>, buttons?: number): Promise<void> {
+  private async send(to: string, length: number, message: Record<string, unknown>, buttons?: number): Promise<string | undefined> {
     const fields = { mode: this.config.sendMode, kind: buttons ? "buttons" : "text", to: hashId(to, this.config.appSecret), length, buttons };
     if (this.config.sendMode !== "live") {
       logLine(this.log, "wa_send", { ...fields, result: "would_send" });
-      return;
+      return `wamid.DRYRUN${randomUUID().replace(/-/g, "")}`;
     }
     const { accessToken, phoneNumberId } = this.config;
     if (!accessToken || !phoneNumberId) throw new Error("Live sending needs WA_ACCESS_TOKEN and WA_PHONE_NUMBER_ID.");
@@ -214,13 +221,17 @@ export class MetaCloudAdapter implements Transport {
       throw new Error(`WhatsApp send failed: HTTP ${res.status}`);
     }
     logLine(this.log, "wa_send", { ...fields, result: "ok" });
+    // Meta answers { messages: [{ id: "wamid..." }] }.
+    const reply = (await res.json().catch(() => undefined)) as { messages?: { id?: unknown }[] } | undefined;
+    const id = reply?.messages?.[0]?.id;
+    return typeof id === "string" ? id : undefined;
   }
 }
 
 /** For tests: parses and verifies like Meta, records sends instead of sending. */
 export class FakeAdapter implements Transport {
-  /** text is the body for a button message; buttons is set only for those. */
-  readonly sent: { to: string; text: string; buttons?: Button[] }[] = [];
+  /** text is the body for a button message; buttons is set only for those. id is the made-up WhatsApp ID. */
+  readonly sent: { to: string; text: string; buttons?: Button[]; id: string }[] = [];
   /** Set to make the next sends fail. */
   failSends = false;
 
@@ -234,14 +245,18 @@ export class FakeAdapter implements Transport {
     return parseMetaPayload(body);
   }
 
-  async sendText(to: string, text: string): Promise<void> {
+  async sendText(to: string, text: string): Promise<string | undefined> {
     if (this.failSends) throw new Error("fake send failed");
-    this.sent.push({ to, text });
+    const id = `wamid.OUT${this.sent.length + 1}`;
+    this.sent.push({ to, text, id });
+    return id;
   }
 
-  async sendButtons(to: string, body: string, buttons: Button[]): Promise<void> {
+  async sendButtons(to: string, body: string, buttons: Button[]): Promise<string | undefined> {
     checkButtons(body, buttons);
     if (this.failSends) throw new Error("fake send failed");
-    this.sent.push({ to, text: body, buttons });
+    const id = `wamid.OUT${this.sent.length + 1}`;
+    this.sent.push({ to, text: body, buttons, id });
+    return id;
   }
 }
