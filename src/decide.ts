@@ -50,6 +50,51 @@ export function sinceLastReply<T extends Pick<MessageRow, "role">>(messages: T[]
   return messages.slice(i);
 }
 
+// --- Acknowledgements -------------------------------------------------------------------
+
+/** Words that only acknowledge or close ("ok thanks", "noted", "I'll be waiting"). Matched after lowercasing. */
+const ACK_PHRASES = [
+  "thank you so much", "thank you very much", "thanks so much", "thanks a lot", "thanks a million", "thank you", "thanks", "thank u",
+  "thx", "tnx", "tanks", "i'll be waiting", "i will be waiting", "will be waiting", "i'll wait", "i will wait", "waiting",
+  "sounds good", "all right", "alright", "alrighty", "okay", "okk", "ok", "k", "kk", "noted", "got it", "understood",
+  "no problem", "no wahala", "cool", "great", "nice", "perfect", "sure", "fine", "lovely", "amazing", "awesome",
+  "god bless", "bless you", "appreciate it", "much appreciated", "have a nice day", "have a good day", "talk soon",
+  "see you", "bye", "goodbye", "good night", "goodnight", "chat later", "e don do",
+];
+/** Words that can sit around them without changing the meaning ("ok then", "thanks dear", "alright ma"). */
+const ACK_FILLER = ["so", "much", "very", "then", "dear", "sir", "ma", "madam", "boss", "o", "oh", "ah", "and", "again", "really", "too", "for", "it", "the", "info", "information", "reply", "response", "now", "a", "lot"];
+
+/** Non-text messages that are just a reaction to the last message. */
+export const ACK_TYPES = ["reaction", "sticker"];
+
+/**
+ * True if the text only acknowledges or closes ("ok", "thanks", "alright", "I'll be waiting", "noted", emoji only).
+ * Emoji (with any skin tone) are dropped with the punctuation, so "👍🏾" and "🙏🏾" are emoji-only.
+ * Any question mark, or any other word, means it isn't ("ok, and the half-day?", "ok what time?").
+ */
+export function isAcknowledgement(text: string): boolean {
+  if (text.includes("?")) return false;
+  let rest = ` ${text.toLowerCase().replace(/[‘’]/g, "'").replace(/[^\p{L}\p{N}' ]+/gu, " ").replace(/\s+/g, " ").trim()} `;
+  for (const phrase of [...ACK_PHRASES].sort((a, b) => b.length - a.length)) rest = rest.split(` ${phrase} `).join(" ");
+  for (const word of ACK_FILLER) rest = rest.split(` ${word} `).join(" ");
+  // Repeat once: removing a phrase can leave another next to it ("ok ok thanks").
+  for (const phrase of ACK_PHRASES) rest = rest.split(` ${phrase} `).join(" ");
+  return rest.trim() === "";
+}
+
+/**
+ * The business wrote last and every customer message since only acknowledges it: nothing to answer.
+ * Not when the business never wrote (a "thanks" starts a conversation), and not when the business's last message
+ * asked something ("Want me to hold it?" + "ok" is a yes, not a goodbye).
+ */
+export function noReplyNeeded(messages: Pick<MessageRow, "role" | "kind" | "type" | "text">[]): boolean {
+  const burst = sinceLastReply(messages);
+  if (!burst.length || burst.length === messages.length) return false;
+  const lastBusiness = messages[messages.length - burst.length - 1];
+  if (lastBusiness.text?.includes("?")) return false;
+  return burst.every((m) => (m.kind === "text" ? isAcknowledgement(m.text ?? "") : ACK_TYPES.includes(m.type)));
+}
+
 interface Rule {
   code: string;
   reason: string;

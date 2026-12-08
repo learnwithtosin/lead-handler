@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Classification } from "./classify.js";
 import { DailyUsage, Llm, type ModelClient } from "./llm.js";
-import { ALREADY_DONE, formatFyi, formatNudge, IDLE, normalizeNumber, parseButtonId, parseCommand } from "./owner.js";
+import { isAcknowledgement } from "./decide.js";
+import { findIssues } from "./guard.js";
+import { ALREADY_DONE, availabilityReply, customerDate, depositPercent, formatFyi, formatNudge, IDLE, normalizeNumber, parseButtonId, parseCommand } from "./owner.js";
 import { formatQueue } from "./queue.js";
 import { Store, type QueueRow } from "./store.js";
 import { FakeAdapter, MetaCloudAdapter, metaPayload, parseMetaPayload, type Button, type FakeMessage } from "./transport.js";
@@ -651,6 +653,210 @@ test("if WhatsApp refuses the buttons, the nudge goes out as text with 1 / 2 / 3
   assert.match(s.last().text, /Suggested reply:[\s\S]*\n\nReply 1 for Send, 2 for Change it or 3 for Ignore\.$/);
   await s.owner("1");
   assert.deepEqual(s.toCustomer(), [DRAFT]);
+});
+
+// --- Availability: [Yes, free] [No, booked] [Reply] (Stage 4d) -----------------------------------
+
+const CHECK_DATE = answer("Hi Client 1! Let me check Saturday 19th for you.");
+
+test("customerDate: the customer's own words for one clear date; none or several gives none", () => {
+  const cases: [string, string | undefined][] = [
+    ["Are you free on Saturday 19th?", "Saturday 19th"],
+    ["is 19/12 available", "19/12"],
+    ["what about 19th December", "19th December"],
+    ["Dec 19?", "Dec 19"],
+    ["this saturday?", "this Saturday"],
+    ["next weekend", "next weekend"],
+    ["the 19th?", "the 19th"],
+    ["sat 19 dec", "Sat 19 Dec"],
+    ["I sat in the sun on Saturday", "Saturday"],
+    ["May I book?", undefined],
+    ["free on the 14th or Sunday?", undefined],
+    ["Saturday 19th? Saturday 19th please", "Saturday 19th"],
+  ];
+  for (const [text, said] of cases) assert.equal(customerDate(text, START)?.said, said, text);
+});
+
+test("relative dates are worked out from the customer's message time in Lagos; 'this weekend' isn't one day", () => {
+  // START is Thursday 3 December 2026, 11:00 in Lagos.
+  const cases: [string, string | undefined][] = [
+    ["Are you free today?", "Thursday 3rd"],
+    ["tonight?", "Thursday 3rd"],
+    ["Can we do tomorrow?", "Friday 4th"],
+    ["this Saturday?", "Saturday 5th"],
+    ["Saturday?", "Saturday 5th"],
+    ["next Saturday?", "Saturday 5th"],
+    ["this Thursday?", "Thursday 3rd"], // today
+    ["next Thursday?", "Thursday 10th"],
+    ["Is Wednesday free?", "Wednesday 9th"],
+    ["this weekend?", undefined],
+    ["next weekend?", undefined],
+    ["Saturday 19th?", "Saturday 19th"], // absolute: as written
+    ["19/12?", "19/12"],
+  ];
+  for (const [text, date] of cases) assert.equal(customerDate(text, START)!.date, date, text);
+  // 23:30 UTC on Thursday is already Friday 00:30 in Lagos.
+  assert.equal(customerDate("tomorrow?", new Date("2026-12-03T23:30:00Z"))!.date, "Saturday 5th");
+  // Into the next month: the month is added.
+  assert.equal(customerDate("tomorrow?", new Date("2026-12-31T12:00:00Z"))!.date, "Friday 1st January");
+  assert.equal(customerDate("next Monday?", new Date("2026-12-31T12:00:00Z"))!.date, "Monday 4th January");
+});
+
+test("relative date: the nudge shows the worked-out date and what they said; the reply uses the date", async () => {
+  const s = setup({ answers: [CHECK_DATE] });
+  await s.ownerWindowOpen();
+  await s.customer("Are you free this Saturday?");
+  assert.match(s.last().text, /\nIs Saturday 5th \(they said "this Saturday"\) free\?$/);
+  await s.tap("free:1");
+  assert.deepEqual(s.toCustomer(), ["Good news, Saturday 5th is free! Want me to hold it? A 50% deposit secures the date."]);
+
+  const vague = setup({ answers: [CHECK_DATE] });
+  await vague.ownerWindowOpen();
+  await vague.customer("Any space this weekend?");
+  assert.match(vague.last().text, /\nIs "this weekend" free\?$/);
+  await vague.tap("free:1");
+  assert.deepEqual(vague.toCustomer(), ["Good news, that date is free! Want me to hold it? A 50% deposit secures the date."]);
+  const no = setup({ answers: [CHECK_DATE] });
+  await no.ownerWindowOpen();
+  await no.customer("Any space this weekend?");
+  await no.tap("booked:1");
+  assert.deepEqual(no.toCustomer(), ["Sorry, that date is already booked. Do you have another date in mind?"]);
+});
+
+test("availability reply: deposit wording only if the profile has it; 'is free' is the owner's confirmed answer", () => {
+  assert.equal(depositPercent(profile), 50);
+  assert.equal(availabilityReply(true, "Saturday 19th", profile), "Good news, Saturday 19th is free! Want me to hold it? A 50% deposit secures the date.");
+  const noDeposit = profile.replace(/^.*Payment terms.*$/m, "- **Payment terms:** Pay in full on the day.");
+  assert.equal(depositPercent(noDeposit), undefined);
+  assert.equal(availabilityReply(true, "Saturday 19th", noDeposit), "Good news, Saturday 19th is free! Want me to hold it?");
+  assert.equal(availabilityReply(false, "19/12", profile), "Sorry, 19/12 is already booked. Do you have another date in mind?");
+  // The guard does run on it: the only finding is the "is free" claim the owner confirmed by tapping the button.
+  const issues = findIssues(availabilityReply(true, "Saturday 19th", profile), { profile, conversation: "Are you free on Saturday 19th?" });
+  assert.deepEqual(issues.map((i) => `${i.kind}:${i.text}`), ["claim:is free"]);
+});
+
+test("availability nudge: Is <date> free? with [Yes, free] [No, booked] [Reply]", async () => {
+  const s = setup({ answers: [CHECK_DATE] });
+  await s.ownerWindowOpen();
+  await s.customer("Are you free on Saturday 19th?");
+  assert.equal(s.store.openQueue()[0].code, "availability");
+  assert.equal(s.last().text, `New message from Ada 👋\n"Are you free on Saturday 19th?"\nIs Saturday 19th free?`);
+  assert.deepEqual(s.last().buttons, [
+    { id: "free:1", title: "Yes, free" },
+    { id: "booked:1", title: "No, booked" },
+    { id: "reply:1", title: "Reply" },
+  ]);
+});
+
+test("Yes, free / No, booked send the short reply, follow SEND_MODE, and name the customer", async () => {
+  const yes = setup({ answers: [CHECK_DATE] });
+  await yes.ownerWindowOpen();
+  await yes.customer("Are you free on Saturday 19th?");
+  await yes.tap("free:1", "Yes, free");
+  assert.deepEqual(yes.toCustomer(), ["Good news, Saturday 19th is free! Want me to hold it? A 50% deposit secures the date."]);
+  assert.equal(yes.last().text, "Test mode: this would have gone to Ada ✅");
+  assert.equal(yes.store.queueItem(1)!.resolution, "yes_free");
+  assert.ok(yes.store.decisions(1).some((d) => d.code === "owner_yes_free"));
+  await yes.tap("booked:1");
+  assert.equal(yes.last().text, ALREADY_DONE);
+
+  const no = setup({ answers: [CHECK_DATE] });
+  await no.ownerWindowOpen();
+  await no.customer("Is 19/12 available?");
+  await no.owner("2"); // typed fallback for the second button
+  assert.deepEqual(no.toCustomer(), ["Sorry, 19/12 is already booked. Do you have another date in mind?"]);
+  assert.equal(no.store.queueItem(1)!.resolution, "no_booked");
+});
+
+test("availability: Reply lets the owner type their own; a closed customer window still blocks Yes", async () => {
+  const s = setup({ answers: [CHECK_DATE] });
+  await s.ownerWindowOpen();
+  await s.customer("Are you free on Saturday 19th?");
+  await s.tap("reply:1", "Reply");
+  assert.equal(s.last().text, "Type the reply you want to send to Ada.");
+  await s.owner("Saturday morning is taken, but 3pm works!");
+  assert.deepEqual(s.toCustomer(), ["Saturday morning is taken, but 3pm works!"]);
+
+  const late = setup({ answers: [CHECK_DATE] });
+  await late.ownerWindowOpen();
+  await late.customer("Are you free on Saturday 19th?");
+  late.setNow(new Date(START.getTime() + 25 * HOUR));
+  await late.tap("free:1");
+  assert.match(late.last().text, /over 24 hours old/);
+  assert.equal(late.toCustomer().length, 0);
+});
+
+test("availability with no clear date (none, or two): the usual Send / Change it / Ignore", async () => {
+  const s = setup({ answers: [CHECK_DATE] });
+  await s.ownerWindowOpen();
+  await s.customer("Are you free on the 14th or Sunday?");
+  assert.equal(s.store.openQueue()[0].code, "availability");
+  assert.deepEqual(s.titles(), SEND_CHANGE_IGNORE);
+  await s.tap("free:1"); // e.g. a typed shortcut or an old button: there's no single date to answer about
+  assert.equal(s.last().text, "Type the reply you want to send to Ada.");
+  assert.equal(s.toCustomer().length, 0);
+});
+
+// --- Acknowledgements: no reply needed (Stage 4d) -----------------------------------------------
+
+test("isAcknowledgement: closing words and emoji only; any question or other words is not", () => {
+  for (const yes of [
+    "ok", "Ok thanks 🙏", "Thank you so much!", "alright ma", "I'll be waiting", "noted", "👍👍", "Okay thank you for the info", "Thanks, have a nice day",
+    // Stage 4d additions
+    "ok o", "Okay o", "alright o", "No wahala", "e don do", "thanks ma", "Thanks sir", "thank you ma", "Thank you sir", "tnx", "thx",
+    "noted sir", "Noted ma", "okay boss", "Ok boss 👍🏾", "God bless", "👍🏾", "🙏🏾", "🙏🏿🙏🏻", "👌🏽", "Ok o 🙏🏾",
+  ]) {
+    assert.ok(isAcknowledgement(yes), yes);
+  }
+  for (const no of ["ok, and the half-day?", "ok?", "ok what time", "thanks, how much is it", "Great, book me", "yes please", "Can I pay tomorrow"]) {
+    assert.ok(!isAcknowledgement(no), no);
+  }
+});
+
+test("after the business answered, 'ok thanks' gets no draft, no nudge, no reply, no FYI, and no AI call", async () => {
+  for (const ack of [{ text: "Ok thanks 🙏" }, { text: "I'll be waiting" }, { text: "noted" }, { text: "👍" }, { text: "", type: "reaction" }, { text: "", type: "sticker" }]) {
+    const s = setup({ answers: [SIMPLE_ANSWER] }); // one answer only: a second AI call would fail and be queued
+    await s.ownerWindowOpen();
+    await s.customer("How much is the mini portrait?"); // auto-replied, with an FYI
+    const before = s.transport.sent.length;
+    await s.customer(ack.text, { type: ack.type, at: new Date(START.getTime() + 60_000) });
+    const label = ack.type ?? ack.text;
+    assert.equal(s.transport.sent.length, before, `${label}: nothing sent to anyone`);
+    assert.equal(s.store.openQueue().length, 0, label);
+    assert.ok(s.logs.some((l) => /decision conv=1 action=no_reply_needed$/.test(l)), label);
+    assert.equal(s.store.decisions(1).at(-1)!.action, "no_reply_needed", label);
+    assert.equal(s.store.pendingConversations().length, 0, `${label}: marked processed`);
+  }
+});
+
+test("after the owner's reply, 'thank you' also needs nothing", async () => {
+  const s = await withItem();
+  await s.tap("send:1");
+  const before = s.transport.sent.length;
+  await s.customer("Thank you so much!", { at: new Date(START.getTime() + 60_000) });
+  assert.equal(s.transport.sent.length, before);
+  assert.ok(s.logs.some((l) => /action=no_reply_needed/.test(l)));
+});
+
+test("not a closing message: a question after 'ok', a first-message 'thanks', or 'ok' to the business's own question", async () => {
+  const more = setup({ answers: [SIMPLE_ANSWER, PRICE_ANSWER] });
+  await more.ownerWindowOpen();
+  await more.customer("How much is the mini portrait?");
+  await more.customer("ok, and the half-day?", { at: new Date(START.getTime() + 60_000) });
+  assert.equal(more.store.openQueue().length, 1, "classified and sent to the owner");
+
+  const first = setup({ answers: [PRICE_ANSWER] });
+  await first.ownerWindowOpen();
+  await first.customer("Thanks");
+  assert.equal(first.store.openQueue().length, 1, "the business never wrote, so it isn't a reply to anything");
+
+  const asked = setup({ answers: [CHECK_DATE, PRICE_ANSWER] });
+  await asked.ownerWindowOpen();
+  await asked.customer("Are you free on Saturday 19th?");
+  await asked.tap("free:1"); // "...Want me to hold it?"
+  await asked.customer("ok", { at: new Date(START.getTime() + 60_000) });
+  assert.ok(!asked.logs.some((l) => /no_reply_needed/.test(l)), "'ok' to 'Want me to hold it?' is a yes");
+  assert.equal(asked.store.openQueue().length, 1);
 });
 
 // --- Logs and the queue printout ---------------------------------------------------------------

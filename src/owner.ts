@@ -12,7 +12,7 @@
 // written in 24 hours, nudges wait (needs_owner_template) and go out the next time they write.
 // Logs carry item numbers and codes only: never message text, names or numbers.
 import { profileField, type QuestionType } from "./classify.js";
-import { renderTurns, windowOpen, type AutoReply } from "./decide.js";
+import { renderTurns, sinceLastReply, windowOpen, type AutoReply } from "./decide.js";
 import { amountsIn, FACT_KINDS, findIssues, type Issue } from "./guard.js";
 import { failureReason, logLine, type Logger } from "./llm.js";
 import type { NudgeStatus, OwnerChatRow, QueueRow, Resolution, Store } from "./store.js";
@@ -54,8 +54,8 @@ export const looksLikeCommand = (text: string) => parseCommand(text) !== undefin
 /** A swiped "ok" on a message the owner hasn't asked to change means Send, not "send the word ok to the customer". */
 const APPROVE = /^(?:ok|okay|yes|yep|send|send it|👍)[.!]*$/i;
 
-export type Action = "send" | "change" | "ignore" | "reply" | "force" | "done";
-const ACTIONS: Action[] = ["send", "change", "ignore", "reply", "force", "done"];
+export type Action = "send" | "change" | "ignore" | "reply" | "force" | "done" | "free" | "booked";
+const ACTIONS: Action[] = ["send", "change", "ignore", "reply", "force", "done", "free", "booked"];
 
 const TITLES: Record<Action, string> = {
   send: "Send",
@@ -64,6 +64,8 @@ const TITLES: Record<Action, string> = {
   reply: "Reply",
   force: "Send anyway",
   done: "Done",
+  free: "Yes, free",
+  booked: "No, booked",
 };
 
 /** A reply button for one item: the id carries the item, so a late tap still finds it. */
@@ -102,13 +104,120 @@ const clip = (text: string, max: number) => {
   return one.length > max ? `${one.slice(0, max - 1).trimEnd()}…` : one;
 };
 
-/** The nudge for one item: plain words, no item number, with its own buttons. */
-export function formatNudge(row: QueueRow, lastMessage: string): { body: string; buttons: Button[] } {
+// --- Availability ------------------------------------------------------------------------------
+
+const FULL_WEEKDAY = "monday|tuesday|wednesday|thursday|friday|saturday|sunday";
+/** Short forms only count next to a day number ("Sat 19th"): on their own, "sat", "sun" and "wed" are ordinary words. */
+const WEEKDAY = `${FULL_WEEKDAY}|mon|tues?|wed|thur?s?|fri|sat|sun`;
+const MONTH_NAME =
+  "january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec";
+const ORDINAL = "(?:st|nd|rd|th)?";
+/** Most specific first: at the same position, "Saturday 19th" wins over "Saturday". */
+const DATE_PHRASE = new RegExp(
+  [
+    String.raw`(?:(?:this|next)\s+)?(?:${WEEKDAY})\.?,?\s+(?:the\s+)?\d{1,2}${ORDINAL}(?:\s+(?:of\s+)?(?:${MONTH_NAME}))?`,
+    String.raw`\d{1,2}${ORDINAL}\s+(?:of\s+)?(?:${MONTH_NAME})`,
+    String.raw`(?:${MONTH_NAME})\s+\d{1,2}${ORDINAL}`,
+    String.raw`\d{1,2}\/\d{1,2}(?:\/\d{2,4})?`,
+    String.raw`(?:this|next)\s+(?:weekend|${FULL_WEEKDAY})`,
+    String.raw`the\s+\d{1,2}(?:st|nd|rd|th)`,
+    String.raw`tomorrow|today|tonight`,
+    FULL_WEEKDAY,
+  ]
+    .map((p) => `\\b(?:${p})\\b`)
+    .join("|"),
+  "gi",
+);
+const NAME_WORD = new RegExp(`\\b(?:${WEEKDAY}|${MONTH_NAME})\\b`, "gi");
+
+/**
+ * The one date the customer asked about. said: their own words ("Saturday 19th", "tomorrow", "this weekend").
+ * date: what to write in a reply: an absolute date as they wrote it, a relative one (today, tonight, tomorrow,
+ * [this/next] <weekday>) worked out from when they wrote, in Africa/Lagos ("Saturday 19th"), and undefined if it
+ * can't be pinned to one day ("this weekend").
+ * Undefined if there's no date, or more than one ("the 14th or Sunday"): a one-tap yes/no would be ambiguous.
+ */
+export function customerDate(text: string, at: Date): { said: string; date?: string } | undefined {
+  const tidy = (d: string) => d.replace(/\s+/g, " ").replace(NAME_WORD, (w) => w[0].toUpperCase() + w.slice(1).toLowerCase());
+  const found = [...new Set([...text.matchAll(DATE_PHRASE)].map((m) => tidy(m[0])))];
+  if (found.length !== 1) return undefined;
+  const said = found[0];
+  const relative = resolveRelative(said, at);
+  return { said, date: relative === null ? said : relative };
+}
+
+const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const ordinal = (n: number) => `${n}${n % 100 >= 11 && n % 100 <= 13 ? "th" : ["th", "st", "nd", "rd"][n % 10] ?? "th"}`;
+
+/** The calendar day in Lagos (UTC+1, no daylight saving), as a UTC-midnight Date for day arithmetic. */
+function lagosDay(at: Date): Date {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-GB", { timeZone: "Africa/Lagos", year: "numeric", month: "numeric", day: "numeric" })
+      .formatToParts(at)
+      .map((p) => [p.type, p.value]),
+  );
+  return new Date(Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day)));
+}
+
+/**
+ * A relative date worked out from at: "Saturday 19th" (with the month if it isn't at's month: "Thursday 1st January").
+ * undefined: relative but not one day ("this weekend"). null: not relative (an absolute date; use it as written).
+ * "next Saturday" and a bare "Saturday" both mean the first Saturday after today; "this Saturday" can be today.
+ */
+export function resolveRelative(said: string, at: Date): string | undefined | null {
+  const s = said.toLowerCase();
+  const today = lagosDay(at);
+  let ahead: number;
+  if (s === "today" || s === "tonight") ahead = 0;
+  else if (s === "tomorrow") ahead = 1;
+  else if (/weekend/.test(s)) return undefined;
+  else {
+    const m = /^(?:(this|next)\s+)?([a-z]+)$/.exec(s);
+    const target = m ? WEEKDAYS.indexOf(m[2]) : -1;
+    if (target < 0) return null;
+    ahead = (target - today.getUTCDay() + 7) % 7;
+    if (ahead === 0 && m![1] !== "this") ahead = 7;
+  }
+  const day = new Date(today.getTime() + ahead * 86_400_000);
+  const name = WEEKDAYS[day.getUTCDay()];
+  const month = day.getUTCMonth() === today.getUTCMonth() ? "" : ` ${MONTHS[day.getUTCMonth()]}`;
+  return `${name[0].toUpperCase()}${name.slice(1)} ${ordinal(day.getUTCDate())}${month}`;
+}
+
+/** The profile's deposit percentage ("Deposit: 50% to book" -> 50), if it states one. */
+export function depositPercent(profile: string): number | undefined {
+  const m = /deposit\W{0,3}(?:of\s+)?(\d{1,3})\s?%|(\d{1,3})\s?%\s+deposit/i.exec(profile);
+  return m ? Number(m[1] ?? m[2]) : undefined;
+}
+
+/** The short reply for [Yes, free] / [No, booked], from the customer's date ("that date" if it isn't one day) and the profile. */
+export function availabilityReply(free: boolean, date: string | undefined, profile: string): string {
+  date ??= "that date";
+  if (!free) return `Sorry, ${date} is already booked. Do you have another date in mind?`;
+  const deposit = depositPercent(profile);
+  return `Good news, ${date} is free! Want me to hold it?${deposit ? ` A ${deposit}% deposit secures the date.` : ""}`;
+}
+
+type AskedDate = ReturnType<typeof customerDate>;
+
+/** An availability question about one clear date: answered with [Yes, free] [No, booked] [Reply]. */
+const isAvailability = (row: QueueRow, date: AskedDate) => row.code === "availability" && row.kind !== "needs_template" && !!date;
+
+/** "Saturday 19th"; a worked-out date also shows what the customer said, so the owner can catch a misreading. */
+const askedText = (asked: NonNullable<AskedDate>) =>
+  asked.date === asked.said ? asked.said : asked.date ? `${asked.date} (they said "${asked.said}")` : `"${asked.said}"`;
+
+/** The nudge for one item: plain words, no item number, with its own buttons. date: the customer's date, if any. */
+export function formatNudge(row: QueueRow, lastMessage: string, date?: AskedDate): { body: string; buttons: Button[] } {
   const who = firstName(row);
   const head = [`New message from ${who} 👋`, `"${clip(lastMessage, LAST_MESSAGE_CHARS)}"`];
   let middle: string[];
   let buttons: Button[];
-  if (row.kind === "needs_template") {
+  if (isAvailability(row, date)) {
+    middle = [`Is ${askedText(date!)} free?`];
+    buttons = [button("free", row.id), button("booked", row.id), button("reply", row.id)];
+  } else if (row.kind === "needs_template") {
     middle = [`It's been over 24 hours since ${who} wrote, so WhatsApp won't let me send a normal reply. You can send ${who} a template from WhatsApp Manager.`];
     buttons = [button("done", row.id)];
   } else if (row.draft) {
@@ -340,6 +449,16 @@ export class OwnerDesk {
       case "force":
         if (!row.pending_edit) return this.act("change", row.id, via);
         return this.sendToCustomer(row, row.pending_edit, row.pending_edit === row.draft ? "sent" : "edited", cmd);
+      case "free":
+      case "booked": {
+        const asked = this.dateFor(row);
+        if (!asked) return this.act("reply", row.id, via); // no single date to answer about: let the owner type it
+        const text = availabilityReply(action === "free", asked.date, this.deps.profile);
+        // Fact checks, except the one the owner just confirmed by tapping [Yes, free] ("is free").
+        const issues = findIssues(text, this.sources(row)).filter((i) => FACT_KINDS.includes(i.kind) && !(action === "free" && i.kind === "claim"));
+        if (issues.length) return this.warn(row, text, issues, `the reply to ${who}`, cmd);
+        return this.sendToCustomer(row, text, action === "free" ? "yes_free" : "no_booked", cmd);
+      }
       case "ignore":
       case "done":
         store.closeQueueItem(row.id, "skipped", this.deps.now());
@@ -427,8 +546,16 @@ export class OwnerDesk {
     }
     const last = store.messages(row.conversation_id).filter((m) => m.role === "customer").at(-1);
     const lastText = last ? (last.kind === "text" && last.text ? last.text : `<${last.type} message>`) : "";
-    const { body, buttons } = formatNudge(row, lastText);
+    const { body, buttons } = formatNudge(row, lastText, this.dateFor(row));
     this.markNudge(item, (await this.sayButtons(body, buttons, item)) ? "sent" : "failed");
+  }
+
+  /** The date in the customer's messages since the business last wrote (the question being answered). */
+  private dateFor(row: QueueRow): AskedDate {
+    const burst = sinceLastReply(this.deps.store.messages(row.conversation_id));
+    const last = burst.at(-1);
+    // Relative dates count from the customer's last message, not from when the owner taps.
+    return last ? customerDate(burst.map((m) => m.text ?? "").join("\n"), new Date(last.at)) : undefined;
   }
 
   private sources(row: QueueRow) {

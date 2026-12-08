@@ -36,8 +36,11 @@ export interface MessageRow {
 /** handoff: the owner replies themselves. draft: a checked draft waiting for approval. needs_template: 24h window closed. */
 export type QueueKind = "handoff" | "draft" | "needs_template";
 
-/** How an item was closed: sent (the draft, as is), edited (the owner's text), skipped, or superseded (a newer item replaced it). */
-export type Resolution = "sent" | "edited" | "skipped" | "superseded";
+/**
+ * How an item was closed: sent (the draft, as is), edited (the owner's text), skipped, superseded (a newer item replaced it),
+ * yes_free / no_booked (the owner answered an availability question with a button).
+ */
+export type Resolution = "sent" | "edited" | "skipped" | "superseded" | "yes_free" | "no_booked";
 /**
  * Whether the owner was told on WhatsApp.
  * needs_owner_template: the owner's 24h window was closed (sent when they next write).
@@ -80,7 +83,7 @@ export interface OwnerChatRow {
 }
 
 export interface DecisionInput {
-  action: "sent" | "queued" | "superseded";
+  action: "sent" | "queued" | "superseded" | "no_reply_needed";
   kind?: QueueKind;
   code?: string;
   bucket?: string;

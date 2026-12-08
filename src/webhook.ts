@@ -5,7 +5,7 @@
 import { createServer, type IncomingMessage as HttpRequest, type Server } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { classify, prepare, profileField, restoreNames, restoreText, type Handoff, type Outcome, type Prepared } from "./classify.js";
-import { decide, renderTurns, sinceLastReply, windowOpen, withoutClientName, type AutoReply, type Decision } from "./decide.js";
+import { decide, noReplyNeeded, renderTurns, sinceLastReply, windowOpen, withoutClientName, type AutoReply, type Decision } from "./decide.js";
 import { ConfigError, envValue, failureReason, logLine, type Env, type Llm, type Logger } from "./llm.js";
 import { looksLikeCommand, normalizeNumber, OwnerDesk, type OwnerFyi } from "./owner.js";
 import type { ConversationRow, Store } from "./store.js";
@@ -235,6 +235,14 @@ export class LeadApp {
     const upTo = Math.max(...pending.map((m) => m.id));
     const burst = sinceLastReply(messages);
     logLine(log, "burst", { conv, messages: pending.length });
+
+    if (noReplyNeeded(messages)) {
+      // "ok", "thanks", a 👍 after the business answered: no AI call, no draft, no nudge, no reply, no FYI.
+      store.markProcessed(conv, upTo);
+      store.addDecision(conv, { action: "no_reply_needed" }, this.now());
+      logLine(log, "decision", { conv, action: "no_reply_needed" });
+      return;
+    }
 
     let outcome: Outcome;
     let prepared: Prepared | undefined;
