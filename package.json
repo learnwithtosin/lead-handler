@@ -13,6 +13,7 @@
     "server": "tsx src/server.ts",
     "simulate": "tsx src/simulate.ts",
     "queue": "tsx src/queue.ts",
+    "hubspot:setup": "tsx src/hubspot-setup.ts",
     "test": "tsx --test src/*.test.ts",
     "typecheck": "tsc --noEmit"
   },

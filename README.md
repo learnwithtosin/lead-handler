@@ -97,6 +97,14 @@ npm run queue
 
 Conversations, messages, decisions and the queue are stored in `data/lead-handler.db` (ignored by git) and deleted after `RETENTION_DAYS` (30) without activity. Logs never contain message text, names or numbers.
 
+## HubSpot (optional)
+
+Every WhatsApp conversation can show up in your free HubSpot CRM: one contact per customer with their lead bucket and Lead status, a deal for hot leads (with the package price when the customer named one), and a one-line note each time a reply goes out (who sent it, never the text). It only syncs when `SEND_MODE=live`, and it never slows down WhatsApp replies.
+
+1. In HubSpot, create a service key (Development > Keys > Service keys) with the scopes listed in SPEC.md, and put it in `.env` as `HUBSPOT_TOKEN`.
+2. `npm run hubspot:setup` once: it creates the two custom contact properties and checks your Lead status options and deal pipeline.
+3. Set `HUBSPOT_SYNC=on`.
+
 ## Files
 
 - `src/scrub.ts`: removes personal details. The name mapping lives in memory only and is never written to disk.
@@ -106,7 +114,8 @@ Conversations, messages, decisions and the queue are stored in `data/lead-handle
 - `src/eval.ts`: `npm run eval`. Uses a fixed today (2026-11-28) so scores don't change day to day; samples are dated against it.
 - `src/transport.ts`: the only code that knows Meta's format: `MetaCloudAdapter` (signature check, payload parsing, sending or dry-run) and `FakeAdapter` for tests.
 - `src/webhook.ts`: the server: `GET/POST /webhook`, dedupe, bursts, classify, then send or queue.
-- `src/owner.ts`: owner approvals over WhatsApp: one customer at a time with reply buttons, plain-words warnings, the owner's 24-hour window, and hidden typed shortcuts.
+- `src/hubspot.ts`, `src/hubspot-setup.ts`: the HubSpot sync and `npm run hubspot:setup`.
+- `src/owner.ts`: owner approvals over WhatsApp: each customer's message with its own reply buttons, plain-words warnings, the owner's 24-hour window, and hidden typed shortcuts.
 - `src/decide.ts`: when a reply may be sent automatically, the 24-hour rule, and turning stored messages into the chat lines `prepare()` reads.
 - `src/store.ts`: SQLite storage and retention.
 - `src/server.ts`, `src/simulate.ts`, `src/queue.ts`: `npm run server`, `simulate`, `queue`.

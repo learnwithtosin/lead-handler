@@ -6,6 +6,7 @@ import { createServer, type IncomingMessage as HttpRequest, type Server } from "
 import { timingSafeEqual } from "node:crypto";
 import { classify, prepare, profileField, restoreNames, restoreText, type Handoff, type Outcome, type Prepared } from "./classify.js";
 import { decide, noReplyNeeded, renderTurns, sinceLastReply, windowOpen, withoutClientName, type AutoReply, type Decision } from "./decide.js";
+import { NO_SYNC, type CrmSync } from "./hubspot.js";
 import { ConfigError, envValue, failureReason, logLine, type Env, type Llm, type Logger } from "./llm.js";
 import { looksLikeCommand, normalizeNumber, OwnerDesk, type OwnerFyi } from "./owner.js";
 import type { ConversationRow, Store } from "./store.js";
@@ -120,6 +121,8 @@ export interface AppDeps {
   timers?: Timers;
   /** OWNER_WA_NUMBER, normalised. Undefined: no nudges and no owner commands. */
   ownerNumber?: string;
+  /** HubSpot sync, run after each decision. Undefined: none. */
+  crm?: CrmSync;
 }
 
 const NON_TEXT: Handoff = {
@@ -136,13 +139,15 @@ export class LeadApp {
   private readonly timers: Timers;
   private readonly businessName: string;
   private readonly owner: OwnerDesk;
+  private readonly crm: CrmSync;
   /** The owner's messages, handled one at a time and in order. */
   private ownerRun: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: AppDeps) {
     this.now = deps.now ?? (() => new Date());
     this.timers = deps.timers ?? realTimers;
-    this.owner = new OwnerDesk({ ...deps, ownerNumber: deps.ownerNumber && normalizeNumber(deps.ownerNumber), autoReply: deps.autoReply ?? "simple", now: this.now });
+    this.crm = deps.crm ?? NO_SYNC;
+    this.owner = new OwnerDesk({ ...deps, crm: this.crm, ownerNumber: deps.ownerNumber && normalizeNumber(deps.ownerNumber), autoReply: deps.autoReply ?? "simple", now: this.now });
     const name = profileField(deps.profile, "Business name");
     if (!name) throw new ConfigError('The profile needs a "Business name" line.');
     this.businessName = name;
@@ -209,6 +214,7 @@ export class LeadApp {
   async idle(): Promise<void> {
     while (this.running.size) await Promise.all(this.running.values());
     await this.ownerRun;
+    await this.crm.idle();
   }
 
   /** After a restart: schedules conversations with unprocessed messages. Returns how many. */
@@ -287,6 +293,7 @@ export class LeadApp {
         store.addMessage(conv, { role: "business", kind: "text", type: "text", text: draft, at: now, processed: true, sendMode: this.deps.sendMode });
         store.addDecision(conv, { action: "sent", code: "ready", ...meta }, now);
         logLine(log, "decision", { conv, action: "sent", bucket: meta.bucket, question: decision.result.question_type });
+        this.crm.after(conv, { bucket: meta.bucket, sent: "auto" }); // after WhatsApp, never waited on
         await this.owner.afterDecision(undefined, superseded);
         const topic = decision.result.topic && prepared ? restoreText(decision.result.topic, prepared) : undefined;
         await this.owner.fyi(conversation, topic, decision.result.question_type, draft);
@@ -316,6 +323,7 @@ export class LeadApp {
     // auto_skip: why AUTO_REPLY=simple didn't answer it by itself (codes only).
     const autoSkip = (this.deps.autoReply ?? "simple") === "simple" ? decision.skip : undefined;
     logLine(log, "decision", { conv, action: "queued", kind: decision.kind, code: decision.code, bucket: meta.bucket, item: itemId, auto_skip: autoSkip });
+    this.crm.after(conv, { bucket: meta.bucket });
     await this.owner.afterDecision(itemId, superseded);
   }
 }

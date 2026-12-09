@@ -16,6 +16,9 @@ export interface ConversationRow {
   created_at: string;
   /** Last activity (any message). Retention is counted from here. */
   updated_at: string;
+  /** HubSpot record IDs once synced (Stage 6): one contact, and at most one deal, per conversation. */
+  hubspot_contact_id: string | null;
+  hubspot_deal_id: string | null;
 }
 
 export interface MessageRow {
@@ -154,6 +157,7 @@ CREATE TABLE IF NOT EXISTS owner_chat (
 
 /** Columns added after a table was first created; existing databases get them on startup. */
 const ADDED_COLUMNS: Record<string, string[]> = {
+  conversations: ["hubspot_contact_id TEXT", "hubspot_deal_id TEXT"],
   owner_queue: ["nudge_status TEXT", "nudged_at TEXT", "resolution TEXT", "closed_at TEXT", "pending_edit TEXT"],
   owner_chat: ["wa_message_id TEXT", "buttons TEXT"],
 };
@@ -196,6 +200,12 @@ export class Store {
       )
       .get(waId, name ?? null, iso, iso) as { id: number };
     return row.id;
+  }
+
+  /** Remembers the HubSpot contact / deal for a conversation, so neither is created twice. */
+  setHubSpotIds(id: number, ids: { contactId?: string; dealId?: string }): void {
+    if (ids.contactId) this.db.prepare("UPDATE conversations SET hubspot_contact_id = ? WHERE id = ?").run(ids.contactId, id);
+    if (ids.dealId) this.db.prepare("UPDATE conversations SET hubspot_deal_id = ? WHERE id = ?").run(ids.dealId, id);
   }
 
   conversation(id: number): ConversationRow | undefined {

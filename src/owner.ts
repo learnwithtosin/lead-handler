@@ -13,6 +13,7 @@
 // Logs carry item numbers and codes only: never message text, names or numbers.
 import { profileField, type QuestionType } from "./classify.js";
 import { renderTurns, sinceLastReply, windowOpen, type AutoReply } from "./decide.js";
+import type { CrmSync } from "./hubspot.js";
 import { amountsIn, FACT_KINDS, findIssues, type Issue } from "./guard.js";
 import { failureReason, logLine, type Logger } from "./llm.js";
 import type { NudgeStatus, OwnerChatRow, QueueRow, Resolution, Store } from "./store.js";
@@ -299,6 +300,8 @@ export interface OwnerDeps {
   /** OWNER_FYI: "each" (default) tells the owner about every auto-reply; "off" doesn't. */
   ownerFyi?: OwnerFyi;
   autoReply?: AutoReply;
+  /** HubSpot sync: a note when the owner's reply goes out. */
+  crm?: CrmSync;
   now: () => Date;
 }
 
@@ -522,6 +525,7 @@ export class OwnerDesk {
     store.addMessage(row.conversation_id, { role: "business", kind: "text", type: "text", text, at: now, processed: true, sendMode });
     store.addDecision(row.conversation_id, { action: "sent", code: `owner_${resolution}`, bucket: row.bucket ?? undefined }, now);
     store.closeQueueItem(row.id, resolution, now);
+    this.deps.crm?.after(row.conversation_id, { bucket: row.bucket ?? undefined, sent: "owner" });
     this.removeTyping(row.id);
     await this.say(sendMode === "live" ? `Sent to ${who} ✅` : `Test mode: this would have gone to ${who} ✅`, row.id);
     return { cmd, item: row.id, result: resolution };
