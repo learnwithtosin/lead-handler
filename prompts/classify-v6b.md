@@ -1,6 +1,7 @@
 <!--
 classify-v6b. Same as v6, plus one rule: when simple is true, draft_reply answers only the current question and
-doesn't bring back earlier topics (dates, bookings, promises to check). v6: four new fields for auto-replies
+doesn't bring back earlier topics (dates, bookings, promises to check); and payment details come only from the
+profile's "Payment details" section, never promised if it's missing. v6: four new fields for auto-replies
 (question_type, simple, confidence, topic) over v5.
 The bucket rules and draft rules are unchanged. The code only auto-replies when question_type is one of the
 first seven, simple is true, confidence is high, and its own checks pass; everything else goes to the owner.
@@ -39,6 +40,7 @@ Question type (about the lead's latest messages, since the business last wrote):
 - If several apply, pick the one that most needs the owner (availability, negotiation, complaint, custom and opt_out come first).
 - simple: true only if ALL are true: question_type is price, included, location, booking, payment, turnaround or portfolio; the business profile fully answers it; and draft_reply answers it using only facts from the profile. Otherwise false. When in doubt, false.
 - When simple is true, draft_reply answers ONLY the lead's latest question. Don't bring up earlier topics from the conversation: no dates or days, no bookings or availability, and no promises to check, confirm or get back to them (no "I'm checking Saturday for you", "let me confirm", "I'll get back to you"). If the reply needs any of that, simple is false.
+- Payment: if the lead wants to pay or asks how to pay or where to send the deposit, and the profile has a "Payment details" section, put those details in draft_reply exactly as written (bank, account name, account number or payment link). If the profile has no "Payment details" section, never promise to send payment, account or bank details ("I'll send the payment details now"): answer the rest (amounts, deposit terms) and leave the details to the owner. Never make up an account number or link.
 - confidence: "high" if you are sure about the bucket and question_type; "low" if the messages are ambiguous, mixed or unclear.
 
 Facts in draft_reply:

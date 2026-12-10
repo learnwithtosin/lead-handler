@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkDraft, pidginIn, registerCheck, unbackedPolicies, wordCount } from "./guard.js";
+import { readFileSync } from "node:fs";
+import { checkDraft, findIssues, paymentDetails, pidginIn, registerCheck, unbackedPolicies, wordCount } from "./guard.js";
 
 const profile = `- **Price range:** ₦60,000 to ₦450,000
 - **Payment terms:** Deposit: 50% to book; balance on the day.
@@ -21,6 +22,76 @@ test("unknown amounts are flagged once each", () => {
   assert.equal(flags.length, 2);
   assert.match(flags[0], /amount "₦50,000"/);
   assert.match(flags[1], /amount "NGN 99000"/);
+});
+
+// --- Amounts worked out from profile facts (live bug: "deposit is 50% (₦30,000)" was flagged) ---
+
+const example = readFileSync("profiles/example-photographer.md", "utf8");
+const exampleChat = "02/12/2026, 09:14 - Client 1: How much is the mini portrait? We are 6 people.";
+const amountIssues = (draft: string, chat = exampleChat) =>
+  findIssues(draft, { profile: example, conversation: chat }).filter((i) => i.kind === "amount").map((i) => i.text);
+
+test("derived: deposit % × a package price passes (the live bug)", () => {
+  assert.deepEqual(amountIssues("The Mini Portrait is ₦60,000 and the deposit is 50% (₦30,000)."), []);
+  assert.deepEqual(amountIssues("For the Half-Day Event, the 50% deposit is ₦90,000."), []);
+  assert.deepEqual(amountIssues("The Full-Day Wedding deposit is ₦225,000."), []);
+});
+
+test("derived: balance (price − deposit) passes", () => {
+  assert.deepEqual(amountIssues("Pay ₦30,000 now to book and the balance of ₦30,000 on the day."), []);
+  assert.deepEqual(amountIssues("Deposit ₦90,000, then ₦90,000 balance on the day."), []);
+});
+
+test("derived: package price × a quantity written in the draft or chat passes", () => {
+  assert.deepEqual(amountIssues("Two Mini Portrait sessions would be ₦120,000."), []);
+  assert.deepEqual(amountIssues("3 packages come to ₦540,000.", "Client 1: I need 3 packages of the half-day"), []);
+  assert.deepEqual(amountIssues("₦60,000 x 2 = ₦120,000."), []);
+});
+
+test("derived: extra-person fee × count, and the total, pass", () => {
+  assert.deepEqual(amountIssues("Up to 4 people are included; 2 extra people at ₦10,000 each is ₦20,000, so ₦80,000 in total."), []);
+  assert.deepEqual(amountIssues("For one extra person it's ₦70,000 in total."), []);
+});
+
+test("amounts that can't be worked out are still flagged", () => {
+  // No count anywhere: ₦70,000 isn't ₦60,000 + 1 × ₦10,000 unless a count is written.
+  assert.deepEqual(amountIssues("The Mini Portrait is ₦70,000.", "Client 1: How much?"), ["₦70,000"]);
+  assert.deepEqual(amountIssues("The deposit is ₦25,000.", "Client 1: How much?"), ["₦25,000"]);
+  assert.deepEqual(amountIssues("Two Mini Portraits are ₦130,000.", "Client 1: How much?"), ["₦130,000"]);
+  // "box 2" isn't a count.
+  assert.deepEqual(amountIssues("Tick box 2 for ₦120,000.", "Client 1: How much?"), ["₦120,000"]);
+});
+
+// --- Payment details ---
+
+test("paymentDetails: the profile's section if filled in; none if missing or empty", () => {
+  assert.match(paymentDetails(example)!, /Example Bank[\s\S]*0000000000/);
+  assert.equal(paymentDetails(profile), undefined);
+  assert.equal(paymentDetails("## Payment details\n\nNothing yet.\n\n## Other"), undefined);
+  assert.equal(paymentDetails("## Payment details\n- **Payment link:** example.com/pay"), "- **Payment link:** example.com/pay");
+});
+
+test("no payment details in the profile: a promise to send them is flagged (the live bug)", () => {
+  for (const draft of [
+    "The deposit is 50%. I'll send the payment details now.",
+    "I will share the account details shortly.",
+    "Great! I'm sending you the bank details.",
+    "Let me send you our account number.",
+    "Payment details are coming!",
+  ]) {
+    const issue = findIssues(draft, { profile, conversation }).find((i) => i.kind === "claim");
+    assert.ok(issue, draft);
+    assert.match(issue.message, /no payment details in the profile/);
+  }
+  // With details in the profile, that's not a guard problem (the auto-reply rules still hold it for the owner).
+  assert.ok(!findIssues("I'll send the payment details now.", { profile: example, conversation }).some((i) => i.kind === "claim"));
+});
+
+test("account numbers in a reply must be the profile's", () => {
+  const facts = (draft: string) => findIssues(draft, { profile: example, conversation: "" }).filter((i) => i.kind === "account").map((i) => i.text);
+  assert.deepEqual(facts("Pay to Example Bank, Example Studio, 0000000000."), []);
+  assert.deepEqual(facts("Pay to Example Bank, 0123456789."), ["0123456789"]);
+  assert.deepEqual(facts("It's ₦60,000 for 15 edited photos."), [], "amounts and small numbers aren't account numbers");
 });
 
 // --- Percentages ---

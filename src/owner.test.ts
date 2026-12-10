@@ -60,7 +60,7 @@ const CHIDI = "15550003333";
 const NAME = "Ada Fakeson";
 const SEND_CHANGE_IGNORE = ["Send", "Change it", "Ignore"];
 
-function setup(opts: { answers?: string[]; owner?: string | null; autoReply?: "simple" | "off"; ownerFyi?: "each" | "off" } = {}) {
+function setup(opts: { answers?: string[]; owner?: string | null; autoReply?: "simple" | "off"; ownerFyi?: "each" | "off"; profile?: string } = {}) {
   const answers = [...(opts.answers ?? [])];
   const logs: string[] = [];
   const log = (line: string) => logs.push(line);
@@ -80,7 +80,7 @@ function setup(opts: { answers?: string[]; owner?: string | null; autoReply?: "s
   let clock = START;
   const ownerNumber = opts.owner === null ? undefined : (opts.owner ?? OWNER);
   const app = new LeadApp({
-    store, transport, profile, template, burstWaitMs: 8_000, log, sendMode: "dry-run", llm, now: () => clock, timers, ownerNumber,
+    store, transport, profile: opts.profile ?? profile, template, burstWaitMs: 8_000, log, sendMode: "dry-run", llm, now: () => clock, timers, ownerNumber,
     autoReply: opts.autoReply, ownerFyi: opts.ownerFyi,
   });
   const receive = (messages: FakeMessage[]) => app.receive(parseMetaPayload(metaPayload(messages)));
@@ -319,6 +319,81 @@ test("regression: a price-only question whose draft pulls in an old date and a p
   // The owner gets it with the usual buttons (the customer named no date this time, so not Yes/No).
   assert.deepEqual(s.titles(s.nudgeFor(item.id)), SEND_CHANGE_IGNORE);
   assert.ok(!s.transport.sent.some((m) => m.to !== OWNER && /checking/.test(m.text)));
+});
+
+// --- Live test bugs (Stage 6 follow-up) ---------------------------------------------------------
+
+/** The example profile without its Payment details section. */
+const NO_PAYMENT_DETAILS = profile.replace(/\n## Payment details[\s\S]*$/, "\n");
+
+test("bug 2: an auto-reply with the deposit worked out (50% of ₦60,000 = ₦30,000) is sent, no false warning", async () => {
+  const draft = "Hi Client 1! The Mini Portrait is ₦60,000. The deposit is 50% (₦30,000), and the balance of ₦30,000 is paid on the day.";
+  const s = setup({ answers: [answer(draft, { ...SIMPLE, question_type: "payment", topic: "the deposit" })] });
+  await s.ownerWindowOpen();
+  await s.customer("How much is the deposit for the mini portrait?");
+  assert.deepEqual(s.toCustomer(), [draft.replace("Client 1", "Ada")]);
+  assert.equal(s.store.openQueue().length, 0);
+});
+
+test("bug 2: the owner typing a worked-out deposit gets no 'price list says' warning", async () => {
+  const s = await withItem();
+  await s.tap("change:1");
+  await s.owner("Hi Ada, the Mini Portrait is ₦60,000 and the 50% deposit is ₦30,000.");
+  assert.equal(s.last().text, "Test mode: this would have gone to Ada ✅");
+});
+
+test("bug 1/3: 'I'll send the payment details now' is never auto-sent", async () => {
+  const draft = "Hi Client 1! The deposit is 50% (₦30,000). I'll send the payment details now.";
+  const s = setup({ answers: [answer(draft, { ...SIMPLE, question_type: "payment" })] });
+  await s.ownerWindowOpen();
+  await s.customer("How do I pay the deposit?");
+  assert.equal(s.toCustomer().length, 0);
+  assert.equal(s.store.openQueue()[0].code, "follow_up");
+});
+
+test("bug 3: no payment details in the profile and the customer wants to pay: the nudge asks the owner for them", async () => {
+  const draft = "Hi Client 1! The deposit is 50% (₦30,000) to book the Mini Portrait.";
+  const s = setup({ profile: NO_PAYMENT_DETAILS, answers: [answer(draft, { bucket: "hot" })] });
+  await s.ownerWindowOpen();
+  await s.customer("I want to pay the deposit for the mini portrait. Send your account details");
+  assert.equal(
+    s.last().text,
+    [
+      "New message from Ada 👋",
+      '"I want to pay the deposit for the mini portrait. Send your account details"',
+      "Ada wants to pay. Add your payment details to the profile or type them in.",
+      "Suggested reply:",
+      `"${draft.replace("Client 1", "Ada")}"`,
+    ].join("\n"),
+  );
+  assert.deepEqual(s.titles(), SEND_CHANGE_IGNORE);
+});
+
+test("bug 3: with payment details in the profile, or when they don't want to pay, no such line", async () => {
+  const withDetails = setup({ answers: [answer("Hi Client 1! Pay ₦30,000 to Example Bank, Example Studio, 0000000000.", { bucket: "hot" })] });
+  await withDetails.ownerWindowOpen();
+  await withDetails.customer("I want to pay the deposit. Send your account details");
+  assert.doesNotMatch(withDetails.last().text, /wants to pay/);
+
+  const price = setup({ profile: NO_PAYMENT_DETAILS, answers: [PRICE_ANSWER] });
+  await price.ownerWindowOpen();
+  await price.customer("How much is the mini portrait?");
+  assert.doesNotMatch(price.last().text, /wants to pay/);
+});
+
+test("bug 3: with details in the profile, a payment answer that gives them exactly is auto-sent; a wrong account number isn't", async () => {
+  const good = "Hi Client 1! The deposit is 50% (₦30,000). Pay to Example Bank, Example Studio, 0000000000.";
+  const s = setup({ answers: [answer(good, { ...SIMPLE, question_type: "payment", topic: "how to pay" })] });
+  await s.ownerWindowOpen();
+  await s.customer("How do I pay the deposit for the mini portrait?");
+  assert.deepEqual(s.toCustomer(), [good.replace("Client 1", "Ada")]);
+
+  const wrong = "Hi Client 1! The deposit is 50% (₦30,000). Pay to Example Bank, Example Studio, 0123456789.";
+  const w = setup({ answers: [answer(wrong, { ...SIMPLE, question_type: "payment" }), answer(wrong, { ...SIMPLE, question_type: "payment" })] });
+  await w.ownerWindowOpen();
+  await w.customer("How do I pay the deposit for the mini portrait?");
+  assert.equal(w.toCustomer().length, 0);
+  assert.equal(w.store.openQueue()[0].code, "guard_failed");
 });
 
 test("draft rules: any date or day reference, and any promise to check or get back, block auto-send", () => {

@@ -70,6 +70,61 @@ function percents(text: string): Found[] {
 
 const monthIndex = (name: string) => MONTHS.indexOf(name.slice(0, 3).toLowerCase()) + 1;
 
+/** How many of something the text says: "2 extra people", "3 packages", "two sessions", "×2". Used for derived amounts. */
+const NUMBER_WORDS = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+const COUNT_NOUN = String.raw`(?:extra\s+|more\s+|additional\s+)?(?:people|persons?|guests?|extras?|packages?|sessions?|shoots?|portraits?|kids|children|adults)`;
+const COUNT = new RegExp(String.raw`\b(\d{1,2}|${NUMBER_WORDS.join("|")})\s+${COUNT_NOUN}\b|(?<![a-z])[×x]\s?(\d{1,2})\b|\b(\d{1,2})\s?[×x](?=\s|₦|$)`, "gi");
+
+function counts(text: string): number[] {
+  return [...text.matchAll(COUNT)].map((m) => {
+    const raw = (m[1] ?? m[2] ?? m[3]).toLowerCase();
+    return NUMBER_WORDS.includes(raw) ? NUMBER_WORDS.indexOf(raw) + 1 : Number(raw);
+  });
+}
+
+/**
+ * Amounts that follow from the sources' facts: percentage × amount (a 50% deposit of ₦60,000), the rest
+ * (balance: ₦60,000 − ₦30,000), amount × a count written in the draft or chat ("2 extra people" × ₦10,000),
+ * and amount + amount × that count (₦60,000 + 2 × ₦10,000). A count must be written down, so an invented
+ * ₦70,000 with no count is still flagged.
+ */
+function derivedAmounts(sourceAmounts: number[], percentages: number[], counted: number[]): Set<string> {
+  const out = new Set<string>();
+  const add = (n: number) => {
+    if (n > 0) out.add(String(Math.round(n)));
+  };
+  for (const a of sourceAmounts) {
+    for (const p of percentages) {
+      if (p <= 0 || p >= 100) continue;
+      add((a * p) / 100);
+      add(a - (a * p) / 100);
+    }
+    for (const n of counted) {
+      if (n < 1 || n > 20) continue;
+      add(a * n);
+      for (const base of sourceAmounts) add(base + a * n);
+    }
+  }
+  return out;
+}
+
+/** Account-like numbers: 8+ digits in a row (bank account numbers are 10 in Nigeria). Not ₦ amounts. */
+const ACCOUNT_NUMBER = /(?<!\d|\d[,.]|₦\s?)\d{8,}(?!\d|[,.]\d)/g;
+
+/** The profile's optional "## Payment details" section (bank, account name and number, or a payment link), if filled in. */
+export function paymentDetails(profile: string): string | undefined {
+  const section = /^##\s*Payment details[^\n]*\n([\s\S]*?)(?=^##\s|(?![\s\S]))/im.exec(profile)?.[1];
+  const lines = section
+    ?.split("\n")
+    .map((l) => l.trim())
+    .filter((l) => /^[-*]|^\d+[.)]/.test(l) && /[\dA-Za-z]/.test(l.replace(/^[-*\d.)\s]+|\*\*[^*]*\*\*/g, "")));
+  return lines?.length ? lines.join("\n") : undefined;
+}
+
+/** Promises to send payment, account or bank details ("I'll send the payment details now"). */
+const PAYMENT_PROMISE =
+  /\b(?:i'?ll|i will|we'?ll|we will|let me|i'?m going to|i am going to|i'?m|i am)\s+(?:now\s+|just\s+)?(?:send|share|forward|drop|text|sending|sharing)\s+(?:you\s+)?(?:the\s+|our\s+|my\s+)?(?:payment|account|bank)(?:\s+account)?\s+(?:details|info(?:rmation)?|number)\b|\b(?:payment|account|bank) details (?:are |will be )?coming\b/i;
+
 /** Dates compared by day and month (the year is often left out in chat). */
 function dates(text: string): Found[] {
   return [
@@ -162,14 +217,14 @@ export interface GuardSources {
  * policies not in the profile) are about what the text says; "style" ones are about how an AI draft sounds.
  */
 export interface Issue {
-  kind: "amount" | "percentage" | "date" | "claim" | "policy" | "banned" | "length" | "dash" | "emoji";
+  kind: "amount" | "percentage" | "date" | "account" | "claim" | "policy" | "banned" | "length" | "dash" | "emoji";
   /** The words in the draft that caused it ("₦70,000", "is free"...). Empty for length. */
   text: string;
   /** The instruction used for the AI retry and the "CHECK THESE:" list. */
   message: string;
 }
 
-export const FACT_KINDS: Issue["kind"][] = ["amount", "percentage", "date", "claim", "policy"];
+export const FACT_KINDS: Issue["kind"][] = ["amount", "percentage", "date", "account", "claim", "policy"];
 
 /** ₦ amounts written in the text, with their value in naira (₦60k -> 60000). */
 export function amountsIn(text: string): { text: string; value: number }[] {
@@ -181,8 +236,14 @@ export function findIssues(draft: string, sources: GuardSources): Issue[] {
   const source = `${sources.profile}\n${sources.conversation.replace(TIMESTAMP, "")}`;
   const issues: Issue[] = [];
 
+  const derived = derivedAmounts(
+    amounts(source).map((a) => Number(a.key)),
+    percents(source).map((p) => Number(p.key)),
+    counts(`${draft}\n${sources.conversation}`),
+  );
   const unknown = (kind: "amount" | "percentage" | "date", find: (t: string) => Found[]) => {
     const known = new Set(find(source).map((f) => f.key));
+    if (kind === "amount") for (const d of derived) known.add(d);
     const reported = new Set<string>();
     for (const f of find(draft)) {
       if (known.has(f.key) || reported.has(f.key)) continue;
@@ -193,6 +254,10 @@ export function findIssues(draft: string, sources: GuardSources): Issue[] {
   unknown("amount", amounts);
   unknown("percentage", percents);
   unknown("date", dates);
+  for (const n of new Set(draft.match(ACCOUNT_NUMBER) ?? [])) {
+    // A wrong account number would send the customer's money somewhere else.
+    if (!source.includes(n)) issues.push({ kind: "account", text: n, message: `remove the number "${n}": it isn't the account number in the profile` });
+  }
 
   const claims = phrasesIn(draft, DONE_CLAIMS);
   const available = normalize(draft).match(DATE_AVAILABLE)?.[0];
@@ -201,7 +266,15 @@ export function findIssues(draft: string, sources: GuardSources): Issue[] {
     issues.push({
       kind: "claim",
       text: p,
-      message: `remove "${p}": don't claim something is done or a date is free (say "I'll send the details now" / "let me check the date for you")`,
+      message: `remove "${p}": don't claim something is done or a date is free (say "let me check the date for you")`,
+    });
+  }
+  const promise = paymentDetails(sources.profile) ? undefined : draft.match(PAYMENT_PROMISE)?.[0];
+  if (promise) {
+    issues.push({
+      kind: "claim",
+      text: promise,
+      message: `remove "${promise}": there are no payment details in the profile, so don't promise to send them. Answer the rest; the owner will share how to pay`,
     });
   }
   for (const p of unbackedPolicies(draft, source)) {

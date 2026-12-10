@@ -14,7 +14,7 @@
 import { profileField, type QuestionType } from "./classify.js";
 import { renderTurns, sinceLastReply, windowOpen, type AutoReply } from "./decide.js";
 import type { CrmSync } from "./hubspot.js";
-import { amountsIn, FACT_KINDS, findIssues, type Issue } from "./guard.js";
+import { amountsIn, FACT_KINDS, findIssues, paymentDetails, type Issue } from "./guard.js";
 import { failureReason, logLine, type Logger } from "./llm.js";
 import type { NudgeStatus, OwnerChatRow, QueueRow, Resolution, Store } from "./store.js";
 import { MAX_BODY, type Button, type IncomingMessage, type SendMode, type Transport } from "./transport.js";
@@ -209,10 +209,22 @@ const isAvailability = (row: QueueRow, date: AskedDate) => row.code === "availab
 const askedText = (asked: NonNullable<AskedDate>) =>
   asked.date === asked.said ? asked.said : asked.date ? `${asked.date} (they said "${asked.said}")` : `"${asked.said}"`;
 
-/** The nudge for one item: plain words, no item number, with its own buttons. date: the customer's date, if any. */
-export function formatNudge(row: QueueRow, lastMessage: string, date?: AskedDate): { body: string; buttons: Button[] } {
+/** The customer wants to pay or asks how ("how do I pay?", "send your account details", "make I pay"). */
+const WANTS_TO_PAY =
+  /\b(?:(?:i|we) (?:want|wan|wanna|would like|'d like) to pay|how (?:do|can|will|should) (?:i|we) pay|ready to pay|make i pay|pay (?:the |my |a )?deposit|make (?:the |a )?(?:payment|deposit|transfer)|(?:send|give|share|drop)(?: me| us)? (?:the |your )?(?:account|bank|payment)(?: details| number| info)?|account (?:number|details)|bank details|payment details|where (?:do|can|should) (?:i|we) (?:pay|send)|transfer (?:the )?(?:money|deposit|payment))\b/i;
+
+export function wantsToPay(text: string): boolean {
+  return WANTS_TO_PAY.test(text);
+}
+
+/**
+ * The nudge for one item: plain words, no item number, with its own buttons. date: the customer's date, if any.
+ * paymentMissing: they want to pay and the profile has no payment details, so the owner is told to add or type them.
+ */
+export function formatNudge(row: QueueRow, lastMessage: string, date?: AskedDate, paymentMissing = false): { body: string; buttons: Button[] } {
   const who = firstName(row);
   const head = [`New message from ${who} 👋`, `"${clip(lastMessage, LAST_MESSAGE_CHARS)}"`];
+  if (paymentMissing && row.kind !== "needs_template") head.push(`${who} wants to pay. Add your payment details to the profile or type them in.`);
   let middle: string[];
   let buttons: Button[];
   if (isAvailability(row, date)) {
@@ -265,6 +277,8 @@ export function plainIssue(issue: Issue, subject: string, profile: string): stri
       return `${subject} mentions ${issue.text}, which isn't in your price list.`;
     case "date":
       return `${subject} mentions ${issue.text}, but that date didn't come up in the chat. Double-check it.`;
+    case "account":
+      return `${subject} has the number ${issue.text}, which isn't the account number in your business details.`;
     case "claim":
       return `${subject} says "${issue.text}". Only send that if you're sure it's true.`;
     case "policy":
@@ -550,7 +564,9 @@ export class OwnerDesk {
     }
     const last = store.messages(row.conversation_id).filter((m) => m.role === "customer").at(-1);
     const lastText = last ? (last.kind === "text" && last.text ? last.text : `<${last.type} message>`) : "";
-    const { body, buttons } = formatNudge(row, lastText, this.dateFor(row));
+    const burstText = sinceLastReply(store.messages(row.conversation_id)).map((m) => m.text ?? "").join("\n");
+    const paymentMissing = !paymentDetails(this.deps.profile) && wantsToPay(burstText);
+    const { body, buttons } = formatNudge(row, lastText, this.dateFor(row), paymentMissing);
     this.markNudge(item, (await this.sayButtons(body, buttons, item)) ? "sent" : "failed");
   }
 

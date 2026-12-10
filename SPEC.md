@@ -20,7 +20,7 @@ Small businesses and startups whose leads go quiet after asking a price.
    - Email addresses become `[EMAIL n]`.
    - Speaker names on `dd/mm/yyyy, hh:mm - Name: message` lines become `Business` (if they match the profile's `Business name`) or `Client 1`, `Client 2`... in order of first appearance. The same names inside message text are replaced too.
    - The placeholder-to-original mapping is kept in memory only, never written to disk.
-3. **Classify** (`src/classify.ts`): fill `prompts/classify-v6b.md` and send it to Gemini. Placeholders: `{business_name}`, `{offer}`, `{price_range}`, `{tone}` (from the profile's `Business name`, `Offer`, `Price range`, `Tone` lines), `{profile}` (whole profile), `{timing}` (today's date, how many days ago the lead and the business last wrote, and whether the business's last message is unanswered; `--today=YYYY-MM-DD` overrides today) and `{conversation}` (scrubbed chat). If the profile is missing one of those lines, stop with a message naming it.
+3. **Classify** (`src/classify.ts`): fill `prompts/classify-v6b.md` and send it to Gemini (v6b also says: payment details only from the profile's `## Payment details`, given exactly; never promised if missing). Placeholders: `{business_name}`, `{offer}`, `{price_range}`, `{tone}` (from the profile's `Business name`, `Offer`, `Price range`, `Tone` lines), `{profile}` (whole profile), `{timing}` (today's date, how many days ago the lead and the business last wrote, and whether the business's last message is unanswered; `--today=YYYY-MM-DD` overrides today) and `{conversation}` (scrubbed chat). If the profile is missing one of those lines, stop with a message naming it.
 4. **Validate** the reply as JSON. All five fields are required:
    - `bucket`: one of `hot`, `warm`, `lukewarm`, `cold`, `not_interested`
    - `reason`: non-empty string
@@ -30,6 +30,9 @@ Small businesses and startups whose leads go quiet after asking a price.
    If it's invalid, retry once, telling the model what was wrong. If it's still invalid, hand off (`invalid_json`).
 5. **Guard** (`src/guard.ts`) the draft in code. Flags:
    - ₦ amounts, percentages and dates (dd/mm, "14 December", "Dec 14th") not in the profile or the conversation. WhatsApp timestamps don't count as sources.
+   - Amounts worked out from those facts pass: a percentage × an amount (50% deposit of ₦60,000 = ₦30,000), the rest (balance ₦30,000), an amount × a count written in the draft or chat ("2 extra people", "two sessions", "×2") and an amount + amount × that count (₦60,000 + 2 × ₦10,000 = ₦80,000). Counts 1 to 20, and only when written down, so an invented ₦70,000 with no count is still flagged.
+   - Account-like numbers (8+ digits) not in the profile or conversation (`account`): a wrong account number would send money elsewhere.
+   - With no `## Payment details` section in the profile: promises to send payment, account or bank details ("I'll send the payment details now", "payment details are coming").
    - Completed-action claims: "I've sent", "I have sent", "already sent", "is free", "removed", "taken you off", "unsubscribed you", and "is available" when it's about a date or time.
    - Business policies not backed word for word by the profile or the conversation: "up to X people", "maximum"/"minimum", "no limit"/"unlimited", "we allow"/"allowed", "extra person/persons/people/guests/hours" (any people-word backs any other), "refund", "we only"/"only N <thing>", and each item after "includes" or before "is included". General advice (best light, what to wear) isn't checked.
    - Banned phrases (`BANNED` in guard.ts), over 60 words, em dashes, more than one emoji.
@@ -80,6 +83,7 @@ Handoff codes: `missing_key`, `config`, `daily_limit`, `call_limit`, `timeout`, 
 - **Nudge**: interactive "button" message (Cloud API, max 3 buttons, body max 1024 characters). No item numbers shown. `New message from <first name> 👋`, the customer's last message in quotes (one line, max 150 characters), then:
   - a draft: `Suggested reply:` + the draft, buttons [Send] [Change it] [Ignore];
   - no draft: "I didn't write a reply for this one. Tap Reply to type your answer.", buttons [Reply] [Ignore];
+  - (any of the above) when the profile has no `## Payment details` and the customer's messages since the business last wrote say they want to pay ("I want to pay", "how do I pay", "send your account details", "make I pay"…): `<name> wants to pay. Add your payment details to the profile or type them in.` right after their message;
   - `needs_template`: "It's been over 24 hours since <name> wrote…", button [Done].
   - No WhatsApp name: `+<number>`.
   Button IDs carry the item (`send:12`, `change:12`, `ignore:12`, `reply:12`, `force:12`, `done:12`), so a late tap acts on the right item; a closed item gets "That one's already done ✅" (superseded: "<name> sent a newer message, so I've replaced this one."). If WhatsApp refuses the buttons, the same text is sent with "Reply 1 for Send, 2 for Change it or 3 for Ignore." Typing 1/2/3 picks the matching button of the message the owner swiped onto, else of the last button message.

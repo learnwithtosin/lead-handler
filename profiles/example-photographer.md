@@ -21,3 +21,11 @@ Only offer these. Never invent other packages, discounts or prices.
 - **Price:** "That's above my budget." → Mention the smaller package, or the deposit split.
 - **Timing:** "The event is still far off" / "Let me check the date." → Offer to hold the date for a short time.
 - **Trust:** "Can I see more of your work?" / "Have you done events this size?" → Share the portfolio link.
+
+## Payment details
+
+Optional. Fill in to let replies give these directly when a lead wants to pay; delete the section if you'd rather send them yourself. (FAKE PLACEHOLDER: not a real account.)
+
+- **Bank:** Example Bank
+- **Account name:** Example Studio
+- **Account number:** 0000000000

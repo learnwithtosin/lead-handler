@@ -3,3 +3,5 @@ node_modules/
 dist/
 eval-*.txt
 data/
+# Real business profiles (bank details, prices): keep them out of git.
+profiles/*.local.md
