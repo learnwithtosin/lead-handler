@@ -50,7 +50,7 @@ export interface Classification {
 /** Profile lines the prompt needs, e.g. "- **Price range:** ₦60,000 to ₦450,000" -> {price_range}. */
 const PROFILE_FIELDS = { business_name: "Business name", offer: "Offer", price_range: "Price range", tone: "Tone" } as const;
 
-export const DEFAULT_PROMPT = "prompts/classify-v6.md";
+export const DEFAULT_PROMPT = "prompts/classify-v6b.md";
 
 /** The model's reply wasn't valid JSON in the expected shape. */
 export class InvalidOutputError extends Error {}

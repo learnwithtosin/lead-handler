@@ -120,6 +120,6 @@ Every WhatsApp conversation can show up in your free HubSpot CRM: one contact pe
 - `src/store.ts`: SQLite storage and retention.
 - `src/server.ts`, `src/simulate.ts`, `src/queue.ts`: `npm run server`, `simulate`, `queue`.
 - `src/llm.ts`: the only file that talks to Gemini. Retries, fallback model, per-call timeout, per-message and daily call caps, and the one-line-per-call log. The model client can be swapped (tests use a fake).
-- `prompts/classify-v6.md`: the classification prompt (default): v5 plus the auto-reply fields (`question_type`, `simple`, `confidence`, `topic`). `v1` to `v5` are kept for comparison.
+- `prompts/classify-v6b.md`: the classification prompt (default): v5 plus the auto-reply fields (`question_type`, `simple`, `confidence`, `topic`), and a simple answer covers only the latest question (no earlier dates, bookings or promises). `v1` to `v6` are kept for comparison.
 - `profiles/`: one business profile per file. Keep the `Business name`, `Offer`, `Price range` and `Tone` lines; the prompt uses them.
 - `samples/`: made-up conversations for testing. The first line, `EXPECTED: <bucket>`, is used by eval and removed before scrubbing, so it never reaches the model.

@@ -303,7 +303,7 @@ test("handoff: availability, negotiation, complaint and opt-out go to the owner 
 });
 
 test("handoff: a draft that promises the owner will check something isn't sent", async () => {
-  const s = setup([answer("Hi Client 1! Let me check that for you and get back to you today.")]);
+  const s = setup([answer("Hi Client 1! Let me check that for you and get back to you shortly.")]);
   s.receive([say("Do you cover events in Lekki?")]);
   await s.flush();
   assert.deepEqual(queued(s), ["draft:follow_up"]);

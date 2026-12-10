@@ -24,7 +24,7 @@ import { FakeAdapter, metaPayload, parseMetaPayload, type FakeMessage } from "./
 import { LeadApp, type Timers } from "./webhook.js";
 
 const profile = readFileSync("profiles/example-photographer.md", "utf8");
-const template = readFileSync("prompts/classify-v6.md", "utf8");
+const template = readFileSync("prompts/classify-v6b.md", "utf8");
 const tmp = mkdtempSync(join(tmpdir(), "lead-handler-hubspot-"));
 let fileNo = 0;
 

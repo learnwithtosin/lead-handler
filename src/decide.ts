@@ -136,9 +136,19 @@ const RULES: Rule[] = [
     result: (r) => r.bucket === "not_interested",
   },
   {
+    // The draft can pull a date in from older history even when the customer only asked the price.
+    code: "draft_date",
+    reason: "The reply mentions a date or day, which only the owner can confirm.",
+    draft: new RegExp(
+      String.raw`\b(?:today|tonight|tomorrow|weekends?|this week|next week|monday|tuesday|wednesday|thursday|friday|saturday|sunday|${MONTHS}|\d{1,2}(?:st|nd|rd|th)|\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)\b`,
+      "i",
+    ),
+  },
+  {
     code: "follow_up",
     reason: "The draft promises the owner will check, confirm or send something.",
-    draft: /\b(?:let me (?:check|confirm|find out|ask|get back)|i'?ll (?:check|confirm|get back|find out|send|call|ask)|i will (?:check|confirm|get back|find out|send|call|ask)|get back to you|will confirm)\b/i,
+    draft:
+      /\b(?:let me (?:check|confirm|find out|ask|get back)|i'?ll (?:check|confirm|get back|find out|send|call|ask)|i will (?:check|confirm|get back|find out|send|call|ask)|i'?m (?:checking|confirming|finding out)|i am (?:checking|confirming|finding out)|checking (?:now|on|for|that|it)|get back to you|will (?:check|confirm))\b/i,
   },
 ];
 

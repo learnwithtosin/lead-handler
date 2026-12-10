@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Classification } from "./classify.js";
 import { DailyUsage, Llm, type ModelClient } from "./llm.js";
-import { isAcknowledgement } from "./decide.js";
+import { autoSendBlockers, isAcknowledgement } from "./decide.js";
 import { findIssues } from "./guard.js";
 import { ALREADY_DONE, availabilityReply, customerDate, depositPercent, formatFyi, formatNudge, IDLE, normalizeNumber, parseButtonId, parseCommand } from "./owner.js";
 import { formatQueue } from "./queue.js";
@@ -18,7 +18,7 @@ import { LeadApp, loadServerConfig, type Timers } from "./webhook.js";
 // --- Helpers ---------------------------------------------------------------------
 
 const profile = readFileSync("profiles/example-photographer.md", "utf8");
-const template = readFileSync("prompts/classify-v6.md", "utf8");
+const template = readFileSync("prompts/classify-v6b.md", "utf8");
 const tmp = mkdtempSync(join(tmpdir(), "lead-handler-owner-"));
 let fileNo = 0;
 
@@ -297,6 +297,51 @@ test("a guard failure blocks the auto-reply; so does a fact that's only in the c
   await echo.customer("My budget is ₦50,000. How much is the mini portrait?");
   assert.equal(echo.toCustomer().length, 0);
   assert.equal(echo.store.openQueue()[0].code, "not_in_profile");
+});
+
+test("regression: a price-only question whose draft pulls in an old date and a promise is NOT auto-sent", async () => {
+  // Live bug: history mentions Saturday 19th; the customer now only asks the price; the AI marked it simple but the
+  // draft said "...I'm checking Saturday the 19th for you now!". It must go to the owner, not the customer.
+  const leaky = "Hi Client 1! The Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos. I'm checking Saturday the 19th for you now!";
+  const s = setup({ answers: [answer("Hi Client 1! Let me check Saturday 19th for you."), answer(leaky, SIMPLE)] });
+  await s.ownerWindowOpen();
+  await s.customer("Are you free on Saturday 19th?");
+  await s.tap("free:1"); // history: the business replied about Saturday 19th
+  const sentBefore = s.toCustomer().length;
+  s.setNow(new Date(START.getTime() + 60_000));
+  await s.customer("How much is the mini portrait?");
+  assert.equal(s.toCustomer().length, sentBefore, "nothing new was sent to the customer");
+  const item = s.store.openQueue()[0];
+  assert.equal(item.code, "draft_date");
+  assert.match(item.reason, /mentions a date or day/);
+  assert.match(item.reason, /promises the owner will check/);
+  assert.ok(s.logs.some((l) => / decision conv=1 action=queued .* auto_skip=rule:draft_date$/.test(l)));
+  // The owner gets it with the usual buttons (the customer named no date this time, so not Yes/No).
+  assert.deepEqual(s.titles(s.nudgeFor(item.id)), SEND_CHANGE_IGNORE);
+  assert.ok(!s.transport.sent.some((m) => m.to !== OWNER && /checking/.test(m.text)));
+});
+
+test("draft rules: any date or day reference, and any promise to check or get back, block auto-send", () => {
+  const r = (draft: string) => JSON.parse(answer(draft, SIMPLE)) as Classification;
+  const codes = (draft: string) => autoSendBlockers("How much is the mini portrait?", r(draft)).map((b) => b.code);
+  for (const draft of [
+    "The Mini Portrait is ₦60,000. See you Saturday!",
+    "The Mini Portrait is ₦60,000, and the 19th looks good.",
+    "The Mini Portrait is ₦60,000. Shall we do 19/12?",
+    "The Mini Portrait is ₦60,000. Tomorrow works too.",
+    "The Mini Portrait is ₦60,000. We have space this weekend.",
+    "The Mini Portrait is ₦60,000. Booking for December?",
+  ]) assert.ok(codes(draft).includes("draft_date"), draft);
+  for (const draft of [
+    "The Mini Portrait is ₦60,000. I'm checking that for you now!",
+    "The Mini Portrait is ₦60,000. Let me check and come back.",
+    "The Mini Portrait is ₦60,000. I'll get back to you shortly.",
+    "The Mini Portrait is ₦60,000. I'll confirm in a bit.",
+    "The Mini Portrait is ₦60,000. Checking now!",
+    "The Mini Portrait is ₦60,000. We will confirm soon.",
+  ]) assert.ok(codes(draft).includes("follow_up"), draft);
+  // A plain profile answer isn't caught (no false alarms on "1 hour", "15 edited photos", "balance on the day").
+  assert.deepEqual(codes("Hi Client 1! The Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos. Deposit: 50% to book; balance on the day."), []);
 });
 
 test("auto_skip: a message not auto-replied logs why, as a code only", async () => {
