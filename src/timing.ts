@@ -76,3 +76,59 @@ export function describeTiming(t: Timing): string {
       : `Business's last message was ${ago(t.businessDaysAgo)}, unanswered: ${t.businessUnanswered ? "yes" : "no"}.`,
   ].join("\n");
 }
+
+// --- Reply context (Stage 6 polish) --------------------------------------------------------
+
+/** "dd/mm/yyyy, hh:mm[:ss][ am|pm] - Speaker: text"; lines without a timestamp continue the previous message. */
+const TURN = /^(\d{1,2})\/(\d{1,2})\/(\d{2,4}), (\d{1,2}):(\d{2})(?::\d{2})?\s*([ap]\.?m\.?)?[^-\n]*- (Business|Client \d+): ?(.*)$/i;
+
+export interface Turn {
+  business: boolean;
+  /** Minutes since 1970 (chat time, no time zone), or undefined if the line's time couldn't be read. */
+  at?: number;
+  text: string;
+}
+
+export function turns(scrubbedChat: string): Turn[] {
+  const out: Turn[] = [];
+  for (const line of scrubbedChat.split("\n")) {
+    const m = TURN.exec(line);
+    if (!m) {
+      if (out.length && line.trim()) out[out.length - 1].text += `\n${line}`;
+      continue;
+    }
+    const year = Number(m[3]) < 100 ? 2000 + Number(m[3]) : Number(m[3]);
+    let hour = Number(m[4]);
+    const half = m[6]?.toLowerCase().replace(/\./g, "");
+    if (half === "pm" && hour < 12) hour += 12;
+    if (half === "am" && hour === 12) hour = 0;
+    const ms = Date.UTC(year, Number(m[2]) - 1, Number(m[1]), hour, Number(m[5]));
+    out.push({ business: m[7] === "Business", at: Number.isFinite(ms) ? ms / 60_000 : undefined, text: m[8] });
+  }
+  return out;
+}
+
+/** What a reply is answering, from the scrubbed chat. */
+export interface ReplyContext {
+  /** The lead's messages since the business last wrote: the question being answered now. */
+  latest: string;
+  /** The business's last message before them, if any. */
+  lastBusiness?: string;
+  /** The business replied within 24 hours before the lead's latest message: a follow-up, not a first reply. */
+  followUp: boolean;
+}
+
+export function replyContext(scrubbedChat: string): ReplyContext {
+  const all = turns(scrubbedChat);
+  let i = all.length;
+  while (i > 0 && !all[i - 1].business) i--;
+  const latest = all.slice(i);
+  const business = i > 0 ? all[i - 1] : undefined;
+  const lastLead = latest.at(-1);
+  const gap = business?.at !== undefined && lastLead?.at !== undefined ? lastLead.at - business.at : undefined;
+  return {
+    latest: latest.map((t) => t.text).join("\n"),
+    lastBusiness: business?.text,
+    followUp: gap !== undefined && gap >= 0 && gap <= 24 * 60,
+  };
+}

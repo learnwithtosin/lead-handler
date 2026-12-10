@@ -8,7 +8,7 @@ import { classify, prepare, profileField, restoreNames, restoreText, type Handof
 import { decide, noReplyNeeded, renderTurns, sinceLastReply, windowOpen, withoutClientName, type AutoReply, type Decision } from "./decide.js";
 import { NO_SYNC, type CrmSync } from "./hubspot.js";
 import { ConfigError, envValue, failureReason, logLine, type Env, type Llm, type Logger } from "./llm.js";
-import { looksLikeCommand, normalizeNumber, OwnerDesk, type OwnerFyi } from "./owner.js";
+import { looksLikeCommand, normalizeNumber, OwnerDesk, type FyiDetail, type OwnerFyi } from "./owner.js";
 import type { ConversationRow, Store } from "./store.js";
 import { localToday } from "./timing.js";
 import type { IncomingMessage, SendMode, Transport } from "./transport.js";
@@ -27,6 +27,8 @@ export interface ServerConfig {
   autoReply: AutoReply;
   /** OWNER_FYI: "each" (default) tells the owner about every auto-reply; "off" doesn't. */
   ownerFyi: OwnerFyi;
+  /** OWNER_FYI_DETAIL: "short" (default): one line with the topic; "full": the whole reply. */
+  ownerFyiDetail: FyiDetail;
   burstWaitMs: number;
   retentionDays: number;
   port: number;
@@ -75,6 +77,7 @@ export function loadServerConfig(env: Env = process.env): ServerConfig {
     sendMode,
     autoReply: choiceSetting(env, "AUTO_REPLY", ["simple", "off"] as const, "simple"),
     ownerFyi: choiceSetting(env, "OWNER_FYI", ["each", "off"] as const, "each"),
+    ownerFyiDetail: choiceSetting(env, "OWNER_FYI_DETAIL", ["short", "full"] as const, "short"),
     burstWaitMs: numberSetting(env, "BURST_WAIT_SECONDS", 8, 0) * 1000,
     retentionDays: numberSetting(env, "RETENTION_DAYS", 30, 1),
     port: Math.floor(numberSetting(env, "PORT", 3000, 1)),
@@ -115,6 +118,8 @@ export interface AppDeps {
   autoReply?: AutoReply;
   /** "each" (the default): the owner gets an FYI for every auto-reply. */
   ownerFyi?: OwnerFyi;
+  /** "short" (the default): one-line FYIs; "full": with the whole reply. */
+  ownerFyiDetail?: FyiDetail;
   /** Undefined: classify() builds Gemini from .env (and hands off if there's no key). Tests pass a fake. */
   llm?: Llm;
   now?: () => Date;
@@ -175,7 +180,7 @@ export class LeadApp {
       // Commands only count from OWNER_WA_NUMBER. A customer's "ok 2" is an ordinary message (it may be a real reply).
       if (m.button || (m.kind === "text" && m.text && looksLikeCommand(m.text))) logLine(log, "owner_cmd", { result: "ignored_not_owner" });
       const conv = store.upsertConversation(m.from, m.name, now);
-      store.addMessage(conv, { role: "customer", kind: m.kind, type: m.type, text: m.text, at: m.at, waMessageId: m.id });
+      store.addMessage(conv, { role: "customer", kind: m.kind, type: m.type, text: m.text, at: m.at, waMessageId: m.id, mediaId: m.mediaId });
       logLine(log, "message", { conv, kind: m.kind, type: m.type, result: "stored" });
       this.schedule(conv);
     }

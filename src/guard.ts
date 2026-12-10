@@ -1,6 +1,8 @@
 // Checks on draft_reply done in code, not left to the LLM (same idea as PostPilot's text.ts).
 // Each problem comes back as a short instruction, used both for the retry and for the "CHECK THESE:" list.
 
+import type { ReplyContext } from "./timing.js";
+
 export const WORD_LIMIT = 60;
 export const MAX_EMOJIS = 1;
 
@@ -210,6 +212,33 @@ export interface GuardSources {
   profile: string;
   /** The scrubbed conversation (the same text the model saw). */
   conversation: string;
+  /** What the draft is answering (AI drafts only): enables the "answer only this" and tone checks. */
+  reply?: ReplyContext;
+}
+
+/** The lead is asking to pay or book, or about the deposit/account: payment details and deposit terms are on topic. */
+const ASKS_ABOUT_PAYING = /\b(?:pay|paying|paid|payment|deposit|balance|book|booking|reserve|secure|account|bank|transfer|make i pay)\b/i;
+/** Payment wording in a draft: deposit or balance terms, account or bank details, a payment link. */
+const PAYMENT_WORDS = /\b(?:deposit|balance|account (?:number|name|details)|bank|transfer|payment link|pay to)\b/i;
+const GREETING = /^\s*(hi|hello|hey|hiya|good (?:morning|afternoon|evening|day)|dear)\b/i;
+const firstWords = (text: string) => normalize(text).replace(/[^\p{L}\p{N}' ]+/gu, " ").trim().split(/\s+/).slice(0, 2).join(" ");
+
+/** The tone checks (AI drafts only): no greeting mid-conversation, no emoji twice in a row, a fresh opening. */
+export function toneIssues(draft: string, reply: ReplyContext): Issue[] {
+  const issues: Issue[] = [];
+  const greeting = reply.followUp ? GREETING.exec(draft)?.[1] : undefined;
+  if (greeting) {
+    issues.push({ kind: "greeting", text: greeting, message: `don't start with "${greeting}": you're already in this conversation, so go straight to the answer` });
+  }
+  const last = reply.lastBusiness ?? "";
+  if (emojisIn(last).length && emojisIn(draft).length) {
+    issues.push({ kind: "emoji", text: emojisIn(draft).join(" "), message: "no emoji this time: the last message already had one" });
+  }
+  const opening = firstWords(draft);
+  if (last && opening.includes(" ") && opening === firstWords(last)) {
+    issues.push({ kind: "repeat", text: opening, message: `start differently from the last message (it also began "${opening}")` });
+  }
+  return issues;
 }
 
 /**
@@ -217,7 +246,7 @@ export interface GuardSources {
  * policies not in the profile) are about what the text says; "style" ones are about how an AI draft sounds.
  */
 export interface Issue {
-  kind: "amount" | "percentage" | "date" | "account" | "claim" | "policy" | "banned" | "length" | "dash" | "emoji";
+  kind: "amount" | "percentage" | "date" | "account" | "claim" | "policy" | "extra" | "banned" | "greeting" | "repeat" | "length" | "dash" | "emoji";
   /** The words in the draft that caused it ("₦70,000", "is free"...). Empty for length. */
   text: string;
   /** The instruction used for the AI retry and the "CHECK THESE:" list. */
@@ -284,7 +313,20 @@ export function findIssues(draft: string, sources: GuardSources): Issue[] {
       message: `check "${p}": business policies (group size, extras, limits, what's included, refunds) must come from the profile. Use the profile's wording or say "let me confirm that for you"`,
     });
   }
+  if (sources.reply && !ASKS_ABOUT_PAYING.test(sources.reply.latest)) {
+    const details = paymentDetails(sources.profile);
+    const accountNumbers = details?.match(/\d{8,}/g) ?? [];
+    const word = draft.match(PAYMENT_WORDS)?.[0] ?? accountNumbers.find((n) => draft.includes(n));
+    if (word) {
+      issues.push({
+        kind: "extra",
+        text: word,
+        message: `remove the payment part ("${word}"): the lead didn't ask about paying or booking. Answer only their latest question`,
+      });
+    }
+  }
   for (const p of phrasesIn(draft, BANNED)) issues.push({ kind: "banned", text: p, message: `remove "${p}": it sounds like AI` });
+  if (sources.reply) issues.push(...toneIssues(draft, sources.reply));
 
   const words = wordCount(draft);
   if (words > WORD_LIMIT) issues.push({ kind: "length", text: "", message: `shorten it: ${words} words, the limit is ${WORD_LIMIT}` });

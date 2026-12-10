@@ -34,6 +34,8 @@ export interface MessageRow {
   processed: number;
   /** Business messages: "dry-run" or "live". */
   send_mode: string | null;
+  /** Customer photos, voice notes...: Meta's media ID, for forwarding to the owner. */
+  media_id: string | null;
 }
 
 /** handoff: the owner replies themselves. draft: a checked draft waiting for approval. needs_template: 24h window closed. */
@@ -158,6 +160,7 @@ CREATE TABLE IF NOT EXISTS owner_chat (
 /** Columns added after a table was first created; existing databases get them on startup. */
 const ADDED_COLUMNS: Record<string, string[]> = {
   conversations: ["hubspot_contact_id TEXT", "hubspot_deal_id TEXT"],
+  messages: ["media_id TEXT"],
   owner_queue: ["nudge_status TEXT", "nudged_at TEXT", "resolution TEXT", "closed_at TEXT", "pending_edit TEXT"],
   owner_chat: ["wa_message_id TEXT", "buttons TEXT"],
 };
@@ -214,14 +217,14 @@ export class Store {
 
   addMessage(
     conversationId: number,
-    m: { role: Role; kind: "text" | "non_text"; type: string; text?: string; at: Date; waMessageId?: string; processed?: boolean; sendMode?: string },
+    m: { role: Role; kind: "text" | "non_text"; type: string; text?: string; at: Date; waMessageId?: string; processed?: boolean; sendMode?: string; mediaId?: string },
   ): number {
     const result = this.db
       .prepare(
-        `INSERT INTO messages (conversation_id, wa_message_id, role, kind, type, text, at, processed, send_mode)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO messages (conversation_id, wa_message_id, role, kind, type, text, at, processed, send_mode, media_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(conversationId, m.waMessageId ?? null, m.role, m.kind, m.type, m.text ?? null, m.at.toISOString(), m.processed ? 1 : 0, m.sendMode ?? null);
+      .run(conversationId, m.waMessageId ?? null, m.role, m.kind, m.type, m.text ?? null, m.at.toISOString(), m.processed ? 1 : 0, m.sendMode ?? null, m.mediaId ?? null);
     this.db.prepare("UPDATE conversations SET updated_at = MAX(updated_at, ?) WHERE id = ?").run(m.at.toISOString(), conversationId);
     return Number(result.lastInsertRowid);
   }

@@ -456,6 +456,7 @@ test("server config: defaults, required secrets, live needs Meta credentials", (
     sendMode: "dry-run",
     autoReply: "simple",
     ownerFyi: "each",
+    ownerFyiDetail: "short",
     burstWaitMs: 8_000,
     retentionDays: 30,
     port: 3000,
@@ -470,6 +471,8 @@ test("server config: defaults, required secrets, live needs Meta credentials", (
   assert.throws(() => loadServerConfig({ ...base, AUTO_REPLY: "yes" }), /AUTO_REPLY in .env must be simple or off/);
   assert.equal(loadServerConfig({ ...base, OWNER_FYI: "off" }).ownerFyi, "off");
   assert.throws(() => loadServerConfig({ ...base, OWNER_FYI: "daily" }), /OWNER_FYI/);
+  assert.equal(loadServerConfig({ ...base, OWNER_FYI_DETAIL: "FULL" }).ownerFyiDetail, "full");
+  assert.throws(() => loadServerConfig({ ...base, OWNER_FYI_DETAIL: "long" }), /OWNER_FYI_DETAIL in .env must be short or full/);
   // An old .env with AUTO_SEND stops with a clear message instead of silently changing what gets sent.
   assert.throws(() => loadServerConfig({ ...base, AUTO_SEND: "false" }), /AUTO_SEND was replaced by AUTO_REPLY/);
 });

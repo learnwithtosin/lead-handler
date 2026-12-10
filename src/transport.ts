@@ -21,7 +21,12 @@ export interface IncomingMessage {
   button?: { id: string; title: string };
   /** A swipe-reply (or a button tap): the WhatsApp ID of our message it answers. */
   contextId?: string;
+  /** A photo, voice note, video, document or sticker: Meta's media ID, to download it (only for forwarding to the owner). */
+  mediaId?: string;
 }
+
+/** Message types that carry a downloadable file. */
+export const MEDIA_TYPES = ["image", "audio", "video", "document", "sticker"];
 
 /** A WhatsApp reply button. id comes back when it's tapped (max 256 chars); title is shown (max 20 chars). */
 export interface Button {
@@ -43,6 +48,8 @@ export interface Transport {
   sendText(to: string, text: string): Promise<string | undefined>;
   /** A message with up to 3 reply buttons (Cloud API interactive "button"). Returns its WhatsApp ID. */
   sendButtons(to: string, body: string, buttons: Button[]): Promise<string | undefined>;
+  /** Re-sends a customer's photo, voice note, video, document or sticker (by its incoming media ID) to another chat. */
+  forwardMedia(to: string, mediaId: string, type: string): Promise<string | undefined>;
 }
 
 function checkButtons(body: string, buttons: Button[]): void {
@@ -93,6 +100,7 @@ export function parseMetaPayload(body: unknown): IncomingMessage[] {
         const reply = m.type === "interactive" && m.interactive?.type === "button_reply" ? m.interactive.button_reply : undefined;
         const button =
           typeof reply?.id === "string" && reply.id.length <= 256 ? { id: reply.id, title: typeof reply.title === "string" ? reply.title : "" } : undefined;
+        const mediaId = MEDIA_TYPES.includes(m.type) ? m[m.type]?.id : undefined;
         out.push({
           id: m.id,
           from: m.from,
@@ -103,6 +111,7 @@ export function parseMetaPayload(body: unknown): IncomingMessage[] {
           type: typeof m.type === "string" && /^[a-z_]{1,20}$/.test(m.type) ? m.type : "unknown",
           ...(button ? { button } : {}),
           ...(typeof m.context?.id === "string" && m.context.id.length <= 256 ? { contextId: m.context.id } : {}),
+          ...(typeof mediaId === "string" && /^[\w.-]{1,128}$/.test(mediaId) ? { mediaId } : {}),
         });
       }
       // value.statuses (sent/delivered/read receipts) are ignored for now.
@@ -121,6 +130,8 @@ export interface FakeMessage {
   button?: Button;
   /** A swipe-reply to this message ID. */
   contextId?: string;
+  /** Media ID for a photo, voice note... (default "fake-media-id"). */
+  mediaId?: string;
   id?: string;
   at?: Date;
 }
@@ -146,7 +157,7 @@ export function metaPayload(messages: FakeMessage[], phoneNumberId = "0000000000
                     ? { interactive: { type: "button_reply", button_reply: { id: m.button?.id ?? "", title: m.button?.title ?? "" } } }
                     : type === "text"
                       ? { text: { body: m.text ?? "" } }
-                      : { [type]: { id: "fake-media-id" } };
+                      : { [type]: { id: m.mediaId ?? "fake-media-id" } };
                 return {
                   from: m.from,
                   id: m.id ?? `wamid.FAKE${randomUUID().replace(/-/g, "")}`,
@@ -174,6 +185,8 @@ export interface MetaConfig {
 /** Graph API version for sending. Check it against Meta's docs when live sending is switched on. */
 export const GRAPH_VERSION = "v23.0";
 const SEND_TIMEOUT_MS = 15_000;
+/** Downloading and re-uploading a photo or voice note can take longer than a text send. */
+const MEDIA_TIMEOUT_MS = 30_000;
 
 export class MetaCloudAdapter implements Transport {
   constructor(
@@ -202,8 +215,46 @@ export class MetaCloudAdapter implements Transport {
     }, buttons.length);
   }
 
-  private async send(to: string, length: number, message: Record<string, unknown>, buttons?: number): Promise<string | undefined> {
-    const fields = { mode: this.config.sendMode, kind: buttons ? "buttons" : "text", to: hashId(to, this.config.appSecret), length, buttons };
+  /**
+   * Downloads the customer's file (GET /<media-id> for its URL, then the URL, both with the access token), uploads it
+   * again (POST /<phone-number-id>/media) and sends it. Incoming media IDs can't be sent directly. Throws on failure.
+   */
+  async forwardMedia(to: string, mediaId: string, type: string): Promise<string | undefined> {
+    const fields = { mode: this.config.sendMode, kind: "media", type, to: hashId(to, this.config.appSecret) };
+    if (this.config.sendMode !== "live") {
+      logLine(this.log, "wa_send", { ...fields, result: "would_send" });
+      return `wamid.DRYRUN${randomUUID().replace(/-/g, "")}`;
+    }
+    const { accessToken, phoneNumberId } = this.config;
+    if (!accessToken || !phoneNumberId) throw new Error("Live sending needs WA_ACCESS_TOKEN and WA_PHONE_NUMBER_ID.");
+    const auth = { Authorization: `Bearer ${accessToken}` };
+    const step = async (name: string, res: Response) => {
+      if (!res.ok) {
+        logLine(this.log, "wa_send", { ...fields, result: "fail", step: name, status: res.status });
+        throw new Error(`WhatsApp media ${name} failed: HTTP ${res.status}`);
+      }
+      return res;
+    };
+    const info = (await (await step("lookup", await this.fetchFn(`https://graph.facebook.com/${GRAPH_VERSION}/${mediaId}`, { headers: auth, signal: AbortSignal.timeout(SEND_TIMEOUT_MS) }))).json()) as {
+      url?: string;
+      mime_type?: string;
+    };
+    if (!info.url) throw new Error("WhatsApp media lookup gave no URL");
+    const file = await (await step("download", await this.fetchFn(info.url, { headers: auth, signal: AbortSignal.timeout(MEDIA_TIMEOUT_MS) }))).arrayBuffer();
+    const mime = info.mime_type ?? "application/octet-stream";
+    const form = new FormData();
+    form.append("messaging_product", "whatsapp");
+    form.append("type", mime);
+    form.append("file", new Blob([file], { type: mime }), `file.${mime.split("/")[1]?.split(";")[0] ?? "bin"}`);
+    const uploaded = (await (
+      await step("upload", await this.fetchFn(`https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/media`, { method: "POST", headers: auth, body: form, signal: AbortSignal.timeout(MEDIA_TIMEOUT_MS) }))
+    ).json()) as { id?: string };
+    if (!uploaded.id) throw new Error("WhatsApp media upload gave no ID");
+    return this.send(to, file.byteLength, { type, [type]: { id: uploaded.id } }, undefined, "media");
+  }
+
+  private async send(to: string, length: number, message: Record<string, unknown>, buttons?: number, kind?: string): Promise<string | undefined> {
+    const fields = { mode: this.config.sendMode, kind: kind ?? (buttons ? "buttons" : "text"), to: hashId(to, this.config.appSecret), length, buttons };
     if (this.config.sendMode !== "live") {
       logLine(this.log, "wa_send", { ...fields, result: "would_send" });
       return `wamid.DRYRUN${randomUUID().replace(/-/g, "")}`;
@@ -234,6 +285,10 @@ export class FakeAdapter implements Transport {
   readonly sent: { to: string; text: string; buttons?: Button[]; id: string }[] = [];
   /** Set to make the next sends fail. */
   failSends = false;
+  /** Forwarded media, in order. */
+  readonly forwarded: { to: string; mediaId: string; type: string; id: string }[] = [];
+  /** Set to make media forwarding fail (sends still work). */
+  failMedia = false;
 
   constructor(readonly appSecret = "test-app-secret") {}
 
@@ -257,6 +312,13 @@ export class FakeAdapter implements Transport {
     if (this.failSends) throw new Error("fake send failed");
     const id = `wamid.OUT${this.sent.length + 1}`;
     this.sent.push({ to, text: body, buttons, id });
+    return id;
+  }
+
+  async forwardMedia(to: string, mediaId: string, type: string): Promise<string | undefined> {
+    if (this.failMedia || this.failSends) throw new Error("fake media forward failed");
+    const id = `wamid.MEDIA${this.forwarded.length + 1}`;
+    this.forwarded.push({ to, mediaId, type, id });
     return id;
   }
 }

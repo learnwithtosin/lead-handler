@@ -209,6 +209,24 @@ const isAvailability = (row: QueueRow, date: AskedDate) => row.code === "availab
 const askedText = (asked: NonNullable<AskedDate>) =>
   asked.date === asked.said ? asked.said : asked.date ? `${asked.date} (they said "${asked.said}")` : `"${asked.said}"`;
 
+/** A non-text message in plain words: "a photo 📷", "a voice note 🎤". */
+export function mediaWords(type: string): string {
+  const words: Record<string, string> = {
+    image: "a photo 📷",
+    audio: "a voice note 🎤",
+    video: "a video 🎥",
+    document: "a document",
+    sticker: "a sticker",
+    location: "their location 📍",
+    contacts: "a contact card",
+    reaction: "a reaction",
+  };
+  return words[type] ?? "a message I can't read here";
+}
+
+/** At most this many of the customer's files are forwarded with one nudge. */
+const MAX_FORWARDED = 3;
+
 /** The customer wants to pay or asks how ("how do I pay?", "send your account details", "make I pay"). */
 const WANTS_TO_PAY =
   /\b(?:(?:i|we) (?:want|wan|wanna|would like|'d like) to pay|how (?:do|can|will|should) (?:i|we) pay|ready to pay|make i pay|pay (?:the |my |a )?deposit|make (?:the |a )?(?:payment|deposit|transfer)|(?:send|give|share|drop)(?: me| us)? (?:the |your )?(?:account|bank|payment)(?: details| number| info)?|account (?:number|details)|bank details|payment details|where (?:do|can|should) (?:i|we) (?:pay|send)|transfer (?:the )?(?:money|deposit|payment))\b/i;
@@ -223,7 +241,8 @@ export function wantsToPay(text: string): boolean {
  */
 export function formatNudge(row: QueueRow, lastMessage: string, date?: AskedDate, paymentMissing = false): { body: string; buttons: Button[] } {
   const who = firstName(row);
-  const head = [`New message from ${who} 👋`, `"${clip(lastMessage, LAST_MESSAGE_CHARS)}"`];
+  const media = /^<(\w+) message>$/.exec(lastMessage)?.[1];
+  const head = [`New message from ${who} 👋`, media ? `${who} sent ${mediaWords(media)}` : `"${clip(lastMessage, LAST_MESSAGE_CHARS)}"`];
   if (paymentMissing && row.kind !== "needs_template") head.push(`${who} wants to pay. Add your payment details to the profile or type them in.`);
   let middle: string[];
   let buttons: Button[];
@@ -256,9 +275,22 @@ const TOPICS: Partial<Record<QuestionType, string>> = {
   portfolio: "your portfolio",
 };
 
-/** The FYI after an auto-reply: "Shosh asked about the Mini Portrait price. I replied: "…" ✅". */
-export function formatFyi(who: string, topic: string | undefined, questionType: QuestionType, reply: string, sendMode: SendMode): string {
+/** OWNER_FYI_DETAIL: "short" (default): one line with the topic; "full": the whole reply. */
+export type FyiDetail = "short" | "full";
+
+/**
+ * The FYI after an auto-reply.
+ * short: "✅ Auto-replied to Shosh: Mini Portrait price (₦60,000)" (the first ₦ amount in the reply, if any).
+ * full: "Shosh asked about the Mini Portrait price. I replied: "…" ✅".
+ */
+export function formatFyi(who: string, topic: string | undefined, questionType: QuestionType, reply: string, sendMode: SendMode, detail: FyiDetail = "full"): string {
   const about = topic?.replace(/[.!?]+$/, "").trim() || TOPICS[questionType] || "something simple";
+  if (detail === "short") {
+    const subject = about.replace(/^(?:the|their|your|a|an)\s+/i, "");
+    const amount = amountsIn(reply)[0]?.text;
+    const label = `${subject[0].toUpperCase()}${subject.slice(1)}${amount ? ` (${amount})` : ""}`;
+    return sendMode === "live" ? `✅ Auto-replied to ${who}: ${label}` : `✅ Test mode: would have auto-replied to ${who}: ${label}`;
+  }
   const replied = sendMode === "live" ? "I replied" : "Test mode: I would have replied";
   return `${who} asked about ${about}. ${replied}: "${reply}" ✅`;
 }
@@ -283,8 +315,14 @@ export function plainIssue(issue: Issue, subject: string, profile: string): stri
       return `${subject} says "${issue.text}". Only send that if you're sure it's true.`;
     case "policy":
       return `${subject} says "${issue.text}", which isn't in your business details.`;
+    case "extra":
+      return `${subject} also brings up payment ("${issue.text}"), which the customer didn't ask about.`;
     case "banned":
       return `${subject} says "${issue.text}", which can sound like a robot.`;
+    case "greeting":
+      return `${subject} starts with "${issue.text}" again, though you're already chatting.`;
+    case "repeat":
+      return `${subject} starts the same way as your last message.`;
     case "length":
       return `${subject} is quite long for WhatsApp.`;
     case "dash":
@@ -313,6 +351,8 @@ export interface OwnerDeps {
   ownerNumber?: string;
   /** OWNER_FYI: "each" (default) tells the owner about every auto-reply; "off" doesn't. */
   ownerFyi?: OwnerFyi;
+  /** OWNER_FYI_DETAIL: "short" (default) or "full". */
+  ownerFyiDetail?: FyiDetail;
   autoReply?: AutoReply;
   /** HubSpot sync: a note when the owner's reply goes out. */
   crm?: CrmSync;
@@ -359,7 +399,7 @@ export class OwnerDesk {
       logLine(this.deps.log, "fyi", { result: "needs_owner_template" });
       return;
     }
-    const sent = await this.say(formatFyi(firstName(customer), topic, questionType, reply, this.deps.sendMode));
+    const sent = await this.say(formatFyi(firstName(customer), topic, questionType, reply, this.deps.sendMode, this.deps.ownerFyiDetail ?? "short"));
     logLine(this.deps.log, "fyi", { result: sent ? "sent" : "failed" });
   }
 
@@ -567,7 +607,27 @@ export class OwnerDesk {
     const burstText = sinceLastReply(store.messages(row.conversation_id)).map((m) => m.text ?? "").join("\n");
     const paymentMissing = !paymentDetails(this.deps.profile) && wantsToPay(burstText);
     const { body, buttons } = formatNudge(row, lastText, this.dateFor(row), paymentMissing);
+    await this.forwardMedia(row);
     this.markNudge(item, (await this.sayButtons(body, buttons, item)) ? "sent" : "failed");
+  }
+
+  /**
+   * Re-sends the customer's photos, voice notes... (since the business last wrote) to the owner, just before the nudge.
+   * A failure is only logged: the nudge still goes, with the plain words ("Ada sent a photo 📷").
+   */
+  private async forwardMedia(row: QueueRow): Promise<void> {
+    const { store, transport, log } = this.deps;
+    const files = sinceLastReply(store.messages(row.conversation_id)).filter((m) => m.media_id).slice(-MAX_FORWARDED);
+    for (const m of files) {
+      try {
+        const id = await transport.forwardMedia(this.deps.ownerNumber!, m.media_id!, m.type);
+        // Kept like any message to the owner, so swiping a reply onto the photo answers this customer.
+        store.addOwnerChat("out", `<${m.type} forwarded>`, this.deps.now(), row.id, { waMessageId: id });
+        logLine(log, "media_forward", { item: row.id, type: m.type, result: "sent" });
+      } catch (err) {
+        logLine(log, "media_forward", { item: row.id, type: m.type, result: "failed", reason: failureReason(err) });
+      }
+    }
   }
 
   /** The date in the customer's messages since the business last wrote (the question being answered). */

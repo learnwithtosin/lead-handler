@@ -5,11 +5,14 @@
 // Model-call log lines go to stderr; redirect stdout (> eval-v6.txt) to keep just the report.
 // question / simple / conf: the AI's question_type, simple and confidence. auto: "yes" if AUTO_REPLY=simple would answer
 // it by itself (the 24h window aside), else the skip code the live server logs (auto_skip=...), from the same decide().
+// tone: "ok", or which tone checks the final draft fails: greeting (greets again mid-conversation), emoji (more than one,
+// or one right after an emoji), repeat (opens like the last business message). Same checks as the guard.
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { BUCKETS, classify, DEFAULT_PROMPT, load, restoreNames } from "./classify.js";
 import { decide } from "./decide.js";
-import { registerCheck } from "./guard.js";
+import { emojisIn, MAX_EMOJIS, registerCheck, toneIssues } from "./guard.js";
+import { replyContext } from "./timing.js";
 import { isoDate, parseToday, takeTodayFlag } from "./timing.js";
 
 const SAMPLES_DIR = "samples";
@@ -37,17 +40,26 @@ interface Row {
   conf: string;
   /** "yes" if AUTO_REPLY=simple would send it by itself (the 24h window aside), else the auto_skip code. */
   auto: string;
+  /** "ok", or the tone checks the draft fails ("greeting,emoji"). "-" with no draft. */
+  tone: string;
   reason?: string;
   draft?: string;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** The guard's tone checks on a draft, as a short label. */
+function toneLabel(draft: string, scrubbedChat: string): string {
+  const kinds = new Set(toneIssues(draft, replyContext(scrubbedChat)).map((i) => i.kind));
+  if (emojisIn(draft).length > MAX_EMOJIS) kinds.add("emoji");
+  return kinds.size ? [...kinds].join(",") : "ok";
+}
+
 function printTable(rows: Row[]): void {
   const cols = ["file", "expected", "got", "status"] as const;
   const w = (key: (typeof cols)[number]) => Math.max(key.length, ...rows.map((r) => r[key].length));
   const count = (list: string[]) => (list.length ? String(list.length) : "-");
-  const extra = ["question", "simple", "conf", "auto"] as const;
+  const extra = ["question", "simple", "conf", "auto", "tone"] as const;
   const ew = (key: (typeof extra)[number]) => Math.max(key.length, ...rows.map((r) => r[key].length));
   type Cells = Pick<Row, (typeof cols)[number] | (typeof extra)[number]>;
   const line = (r: Cells, mark: string, flags: string, register: string) =>
@@ -56,7 +68,7 @@ function printTable(rows: Row[]): void {
       ...extra.map((k) => r[k].padEnd(ew(k))),
       register,
     ].join("  ");
-  const header = { file: "file", expected: "expected", got: "got", status: "status", question: "question", simple: "simple", conf: "conf", auto: "auto" };
+  const header = { file: "file", expected: "expected", got: "got", status: "status", question: "question", simple: "simple", conf: "conf", auto: "auto", tone: "tone" };
   console.log(line(header, "  ", "guard flags", "register"));
   for (const r of rows) console.log(line(r, r.ok ? "✅" : "❌", count(r.flags), r.register));
 }
@@ -112,6 +124,7 @@ async function main(): Promise<void> {
       simple: result ? String(result.simple) : "-",
       conf: result?.confidence ?? "-",
       auto: decision.action === "send" ? "yes" : decision.skip,
+      tone: result ? toneLabel(result.draft_reply, prepared.scrubbed.text) : "-",
       reason: outcome.status === "handoff" ? `${outcome.reason}${result ? ` AI's reason: ${result.reason}` : ""}` : result?.reason,
       draft,
     });

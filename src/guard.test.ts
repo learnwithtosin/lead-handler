@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { checkDraft, findIssues, paymentDetails, pidginIn, registerCheck, unbackedPolicies, wordCount } from "./guard.js";
+import { checkDraft, findIssues, paymentDetails, pidginIn, registerCheck, toneIssues, unbackedPolicies, wordCount } from "./guard.js";
+import { replyContext } from "./timing.js";
 
 const profile = `- **Price range:** ₦60,000 to ₦450,000
 - **Payment terms:** Deposit: 50% to book; balance on the day.
@@ -92,6 +93,50 @@ test("account numbers in a reply must be the profile's", () => {
   assert.deepEqual(facts("Pay to Example Bank, Example Studio, 0000000000."), []);
   assert.deepEqual(facts("Pay to Example Bank, 0123456789."), ["0123456789"]);
   assert.deepEqual(facts("It's ₦60,000 for 15 edited photos."), [], "amounts and small numbers aren't account numbers");
+});
+
+// --- Answer only the latest question, and tone (AI drafts only) ---
+
+const followUpChat = [
+  "02/12/2026, 09:14 - Client 1: I want to book a shoot for my sister",
+  "02/12/2026, 09:20 - Business: Lovely! The Mini Portrait is a good fit 😊",
+  "02/12/2026, 15:02 - Client 1: How much is the mini portrait?",
+].join("\n");
+
+test("replyContext: the lead's latest messages, the business's last one, and whether it's a follow-up (24h)", () => {
+  assert.deepEqual(replyContext(followUpChat), {
+    latest: "How much is the mini portrait?",
+    lastBusiness: "Lovely! The Mini Portrait is a good fit 😊",
+    followUp: true,
+  });
+  const late = followUpChat.replace("02/12/2026, 15:02", "04/12/2026, 15:02");
+  assert.equal(replyContext(late).followUp, false, "over 24h later: a fresh reply may greet");
+  assert.deepEqual(replyContext("02/12/2026, 9:14 am - Client 1: Hi\nsecond line"), { latest: "Hi\nsecond line", lastBusiness: undefined, followUp: false });
+  assert.equal(replyContext("02/12/2026, 11:50 pm - Business: Hi\n03/12/2026, 12:10 am - Client 1: ok").followUp, true, "am/pm across midnight");
+});
+
+test("over-answering: deposit terms or account details only when the latest message asks to pay or book", () => {
+  const issues = (draft: string, chat = followUpChat) =>
+    findIssues(draft, { profile: example, conversation: chat, reply: replyContext(chat) }).filter((i) => i.kind === "extra").map((i) => i.text);
+  assert.deepEqual(issues("The Mini Portrait is ₦60,000. Deposit is 50% to book."), ["Deposit"]);
+  assert.deepEqual(issues("It's ₦60,000. Example Studio, 0000000000."), ["0000000000"]);
+  assert.deepEqual(issues("The Mini Portrait is ₦60,000 for 1 hour."), []);
+  const asksToBook = followUpChat.replace("How much is the mini portrait?", "How do I book the mini portrait?");
+  assert.deepEqual(issues("The deposit is 50% to book. Pay to Example Bank, 0000000000.", asksToBook), []);
+  // Without reply context (the owner's own text), nothing is checked.
+  assert.equal(findIssues("Deposit is 50%.", { profile: example, conversation: followUpChat }).filter((i) => i.kind === "extra").length, 0);
+});
+
+test("tone: no greeting mid-conversation, no emoji right after an emoji, don't open like the last message", () => {
+  const ctx = replyContext(followUpChat);
+  const kinds = (draft: string, c = ctx) => toneIssues(draft, c).map((i) => `${i.kind}:${i.text}`);
+  assert.deepEqual(kinds("Hi Client 1! It's ₦60,000."), ["greeting:Hi"]);
+  assert.deepEqual(kinds("Good morning! It's ₦60,000."), ["greeting:Good morning"]);
+  assert.deepEqual(kinds("It's ₦60,000 🙂"), ["emoji:🙂"]);
+  assert.deepEqual(kinds("Lovely! The Mini Portrait is ₦60,000."), ["repeat:lovely the"]);
+  assert.deepEqual(kinds("It's ₦60,000 for one hour."), []);
+  const first = replyContext("02/12/2026, 09:14 - Client 1: How much is the mini portrait?");
+  assert.deepEqual(kinds("Hi Client 1! It's ₦60,000 🙂", first), [], "a first reply may greet and use one emoji");
 });
 
 // --- Percentages ---

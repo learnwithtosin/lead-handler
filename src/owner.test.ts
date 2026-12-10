@@ -18,7 +18,7 @@ import { LeadApp, loadServerConfig, type Timers } from "./webhook.js";
 // --- Helpers ---------------------------------------------------------------------
 
 const profile = readFileSync("profiles/example-photographer.md", "utf8");
-const template = readFileSync("prompts/classify-v6b.md", "utf8");
+const template = readFileSync("prompts/classify-v6c.md", "utf8");
 const tmp = mkdtempSync(join(tmpdir(), "lead-handler-owner-"));
 let fileNo = 0;
 
@@ -60,7 +60,7 @@ const CHIDI = "15550003333";
 const NAME = "Ada Fakeson";
 const SEND_CHANGE_IGNORE = ["Send", "Change it", "Ignore"];
 
-function setup(opts: { answers?: string[]; owner?: string | null; autoReply?: "simple" | "off"; ownerFyi?: "each" | "off"; profile?: string } = {}) {
+function setup(opts: { answers?: string[]; owner?: string | null; autoReply?: "simple" | "off"; ownerFyi?: "each" | "off"; ownerFyiDetail?: "short" | "full"; profile?: string } = {}) {
   const answers = [...(opts.answers ?? [])];
   const logs: string[] = [];
   const log = (line: string) => logs.push(line);
@@ -81,7 +81,7 @@ function setup(opts: { answers?: string[]; owner?: string | null; autoReply?: "s
   const ownerNumber = opts.owner === null ? undefined : (opts.owner ?? OWNER);
   const app = new LeadApp({
     store, transport, profile: opts.profile ?? profile, template, burstWaitMs: 8_000, log, sendMode: "dry-run", llm, now: () => clock, timers, ownerNumber,
-    autoReply: opts.autoReply, ownerFyi: opts.ownerFyi,
+    autoReply: opts.autoReply, ownerFyi: opts.ownerFyi, ownerFyiDetail: opts.ownerFyiDetail,
   });
   const receive = (messages: FakeMessage[]) => app.receive(parseMetaPayload(metaPayload(messages)));
   const flush = async () => {
@@ -212,6 +212,47 @@ test("transport: taps and swipe-replies are parsed; live sends use the interacti
   assert.equal(calls.length, 1, "dry-run never calls fetch");
 });
 
+test("MetaCloudAdapter.forwardMedia: look up, download, upload, then send; dry-run never calls Meta; incoming media IDs are parsed", async () => {
+  const calls: { url: string; method: string; body?: unknown }[] = [];
+  const responses: Record<string, () => Response> = {
+    lookup: () => new Response(JSON.stringify({ url: "https://lookaside.example/file", mime_type: "image/jpeg" })),
+    download: () => new Response(new Uint8Array([1, 2, 3])),
+    upload: () => new Response(JSON.stringify({ id: "uploaded-1" })),
+    send: () => new Response(JSON.stringify({ messages: [{ id: "wamid.SENT" }] })),
+  };
+  const fakeFetch = (async (url: string, init: RequestInit = {}) => {
+    calls.push({ url, method: init.method ?? "GET", body: init.body });
+    const step = url.endsWith("/media-9") ? "lookup" : url.startsWith("https://lookaside") ? "download" : url.endsWith("/media") ? "upload" : "send";
+    return responses[step]();
+  }) as typeof fetch;
+  const logs: string[] = [];
+  const live = new MetaCloudAdapter({ appSecret: "s", sendMode: "live", accessToken: "t", phoneNumberId: "123" }, (l) => logs.push(l), fakeFetch);
+  assert.equal(await live.forwardMedia(OWNER, "media-9", "image"), "wamid.SENT");
+  assert.deepEqual(
+    calls.map((c) => `${c.method} ${c.url}`),
+    [
+      "GET https://graph.facebook.com/v23.0/media-9",
+      "GET https://lookaside.example/file",
+      "POST https://graph.facebook.com/v23.0/123/media",
+      "POST https://graph.facebook.com/v23.0/123/messages",
+    ],
+  );
+  assert.ok(calls[2].body instanceof FormData);
+  assert.deepEqual(JSON.parse(String(calls[3].body)), { messaging_product: "whatsapp", recipient_type: "individual", to: OWNER, type: "image", image: { id: "uploaded-1" } });
+  assert.match(logs.join("\n"), /wa_send mode=live kind=media to=[0-9a-f]{12} length=3 result=ok/);
+
+  responses.download = () => new Response("gone", { status: 404 });
+  await assert.rejects(live.forwardMedia(OWNER, "media-9", "image"), /download failed: HTTP 404/);
+  const before = calls.length;
+  const dry = new MetaCloudAdapter({ appSecret: "s", sendMode: "dry-run" }, () => {}, fakeFetch);
+  assert.match((await dry.forwardMedia(OWNER, "media-9", "image"))!, /^wamid\.DRYRUN/);
+  assert.equal(calls.length, before, "dry-run never calls fetch");
+
+  const [photo, text] = parseMetaPayload(metaPayload([{ from: CUSTOMER, type: "audio", mediaId: "voice-1" }, { from: CUSTOMER, text: "hi" }]));
+  assert.equal(photo.mediaId, "voice-1");
+  assert.equal(text.mediaId, undefined);
+});
+
 // --- Auto-replies (AUTO_REPLY=simple) ------------------------------------------------------------
 
 test("auto-reply: a simple question is answered at once, and the owner gets an FYI with no buttons", async () => {
@@ -221,11 +262,21 @@ test("auto-reply: a simple question is answered at once, and the owner gets an F
   assert.deepEqual(s.toCustomer(), [DRAFT]);
   assert.equal(s.store.openQueue().length, 0);
   const fyi = s.last();
-  assert.equal(fyi.text, `Ada asked about the Mini Portrait price. Test mode: I would have replied: "${DRAFT}" ✅`);
+  assert.equal(fyi.text, "✅ Test mode: would have auto-replied to Ada: Mini Portrait price (₦60,000)");
   assert.equal(fyi.buttons, undefined);
   assert.ok(s.logs.some((l) => /decision conv=1 action=sent bucket=warm question=price/.test(l)));
   assert.ok(s.logs.some((l) => /fyi result=sent/.test(l)));
-  assert.equal(formatFyi("Shosh", undefined, "payment", "50% to book.", "live"), `Shosh asked about the deposit and payment. I replied: "50% to book." ✅`);
+});
+
+test("FYI: short by default (one line, the topic and the first amount); OWNER_FYI_DETAIL=full has the whole reply", async () => {
+  assert.equal(formatFyi("Shosh", "the Mini Portrait price", "price", "It's ₦60,000 for 1 hour.", "live", "short"), "✅ Auto-replied to Shosh: Mini Portrait price (₦60,000)");
+  assert.equal(formatFyi("Shosh", undefined, "portfolio", "Here you go: example.com/portfolio", "live", "short"), "✅ Auto-replied to Shosh: Portfolio");
+  assert.equal(formatFyi("Shosh", undefined, "payment", "50% to book.", "live", "short"), "✅ Auto-replied to Shosh: Deposit and payment");
+  assert.equal(formatFyi("Shosh", undefined, "payment", "50% to book.", "live", "full"), `Shosh asked about the deposit and payment. I replied: "50% to book." ✅`);
+  const full = setup({ answers: [SIMPLE_ANSWER], ownerFyiDetail: "full" });
+  await full.ownerWindowOpen();
+  await full.customer("How much is the mini portrait?");
+  assert.equal(full.last().text, `Ada asked about the Mini Portrait price. Test mode: I would have replied: "${DRAFT}" ✅`);
 });
 
 test("auto-reply: OWNER_FYI=off sends no FYI; a closed owner window skips it; AUTO_REPLY=off never auto-replies", async () => {
@@ -302,7 +353,7 @@ test("a guard failure blocks the auto-reply; so does a fact that's only in the c
 test("regression: a price-only question whose draft pulls in an old date and a promise is NOT auto-sent", async () => {
   // Live bug: history mentions Saturday 19th; the customer now only asks the price; the AI marked it simple but the
   // draft said "...I'm checking Saturday the 19th for you now!". It must go to the owner, not the customer.
-  const leaky = "Hi Client 1! The Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos. I'm checking Saturday the 19th for you now!";
+  const leaky = "The Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos. I'm checking Saturday the 19th for you now!";
   const s = setup({ answers: [answer("Hi Client 1! Let me check Saturday 19th for you."), answer(leaky, SIMPLE)] });
   await s.ownerWindowOpen();
   await s.customer("Are you free on Saturday 19th?");
@@ -394,6 +445,87 @@ test("bug 3: with details in the profile, a payment answer that gives them exact
   await w.customer("How do I pay the deposit for the mini portrait?");
   assert.equal(w.toCustomer().length, 0);
   assert.equal(w.store.openQueue()[0].code, "guard_failed");
+});
+
+// --- Media: plain words, and the file forwarded to the owner --------------------------------------
+
+test("media nudge: plain words for each type, the file forwarded first, then the buttons", async () => {
+  for (const [type, words] of [["image", "a photo 📷"], ["audio", "a voice note 🎤"], ["document", "a document"], ["video", "a video 🎥"]]) {
+    const s = setup();
+    await s.ownerWindowOpen();
+    let nudgesWhenForwarded = -1;
+    const forward = s.transport.forwardMedia.bind(s.transport);
+    s.transport.forwardMedia = async (to, id, t) => {
+      nudgesWhenForwarded = s.toOwner().filter((m) => m.buttons).length;
+      return forward(to, id, t);
+    };
+    await s.customer("", { type, mediaId: `media-${type}` });
+    assert.deepEqual(s.transport.forwarded.map((f) => [f.to, f.mediaId, f.type]), [[OWNER, `media-${type}`, type]], type);
+    assert.equal(nudgesWhenForwarded, 0, `${type}: forwarded before the buttons message`);
+    assert.match(s.last().text, new RegExp(`^New message from Ada 👋\nAda sent ${words}\n`), type);
+    assert.deepEqual(s.titles(), ["Reply", "Ignore"]);
+    assert.ok(s.logs.some((l) => new RegExp(`media_forward item=1 type=${type} result=sent$`).test(l)));
+    assert.equal(s.toCustomer().length, 0);
+  }
+});
+
+test("media: forwarding fails, the plain-words nudge still goes; a swipe-reply on the forwarded photo answers that customer", async () => {
+  const s = setup();
+  await s.ownerWindowOpen();
+  s.transport.failMedia = true;
+  await s.customer("", { type: "image" });
+  assert.equal(s.transport.forwarded.length, 0);
+  assert.match(s.last().text, /Ada sent a photo 📷/);
+  assert.ok(s.logs.some((l) => / media_forward item=1 type=image result=failed/.test(l)));
+
+  const ok = setup();
+  await ok.ownerWindowOpen();
+  await ok.customer("", { type: "image" });
+  await ok.owner("Lovely! That backdrop works for the Mini Portrait.", { swipeTo: ok.transport.forwarded[0].id });
+  assert.deepEqual(ok.toCustomer(), ["Lovely! That backdrop works for the Mini Portrait."]);
+});
+
+test("media: a photo with a text question forwards the photo; the nudge quotes the text; no forward if the owner's window is closed", async () => {
+  const s = setup({ answers: [PRICE_ANSWER] });
+  await s.ownerWindowOpen();
+  s.receive([
+    { from: CUSTOMER, name: NAME, type: "image", mediaId: "m1", at: START },
+    { from: CUSTOMER, name: NAME, text: "How much for a shoot like this?", at: START },
+  ]);
+  await s.flush();
+  assert.equal(s.transport.forwarded.length, 1);
+  assert.match(s.last().text, /"How much for a shoot like this\?"/);
+
+  const closed = setup();
+  await closed.customer("", { type: "image" }); // the owner hasn't written in 24h
+  assert.equal(closed.transport.forwarded.length, 0);
+});
+
+// --- Over-answering and tone ----------------------------------------------------------------------
+
+test("regression: a price-only question after earlier booking talk doesn't get deposit + account details (retried)", async () => {
+  const overAnswer = "The Mini Portrait is ₦60,000. Deposit is 50% (₦30,000), pay to Example Bank, Example Studio, 0000000000.";
+  const clean = "The Mini Portrait is ₦60,000: 1 hour, 1 location, 15 edited photos.";
+  const s = setup({ answers: [answer("Hi Client 1! Happy to help you book.", { bucket: "hot" }), answer(overAnswer, SIMPLE), answer(clean, SIMPLE)] });
+  await s.ownerWindowOpen();
+  await s.customer("I want to book a shoot for my sister");
+  await s.tap("send:1"); // history: booking came up and the business replied
+  s.setNow(new Date(START.getTime() + 60_000));
+  await s.customer("How much is the mini portrait?");
+  assert.deepEqual(s.toCustomer().slice(1), [clean], "the retry without payment details was auto-sent");
+  assert.ok(s.logs.some((l) => /classify event=retry reason=guard flags=1/.test(l)));
+  assert.ok(!s.transport.sent.some((m) => m.to !== OWNER && /0000000000|deposit/i.test(m.text)));
+});
+
+test("tone: in an ongoing chat a greeting is retried away; a first reply may greet", async () => {
+  const s = setup({ answers: [PRICE_ANSWER, answer("Hi Client 1! It's ₦60,000 for the Mini Portrait.", SIMPLE), answer("It's ₦60,000 for the Mini Portrait.", SIMPLE)] });
+  await s.ownerWindowOpen();
+  await s.customer("Hello, I'm planning a shoot");
+  await s.tap("send:1"); // a first reply, greeting allowed: "Hi Ada! The Mini Portrait is ₦60,000…"
+  assert.match(s.toCustomer()[0], /^Hi Ada!/);
+  s.setNow(new Date(START.getTime() + 60_000));
+  await s.customer("How much is the mini portrait?");
+  assert.equal(s.toCustomer()[1], "It's ₦60,000 for the Mini Portrait.");
 });
 
 test("draft rules: any date or day reference, and any promise to check or get back, block auto-send", () => {
@@ -646,7 +778,7 @@ test("handoff with no draft: Reply, then the typed answer is sent", async () => 
   const s = setup();
   await s.ownerWindowOpen();
   await s.customer("", { type: "image" });
-  assert.match(s.last().text, /^New message from Ada 👋\n"<image message>"\nI didn't write a reply for this one/);
+  assert.match(s.last().text, /^New message from Ada 👋\nAda sent a photo 📷\nI didn't write a reply for this one/);
   await s.tap("reply:1", "Reply");
   assert.equal(s.last().text, "Type the reply you want to send to Ada.");
   await s.owner("Thanks Ada, lovely photo!");

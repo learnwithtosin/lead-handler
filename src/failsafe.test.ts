@@ -73,8 +73,8 @@ const prepared = prepare(chat, profile, template, parseToday("2026-11-28"));
 
 const answer = (draft: string, bucket = "warm") =>
   JSON.stringify({ bucket, reason: 'Said "Can we do Saturday?"', objection: "none", next_step: "Check the date today.", draft_reply: draft });
-const GOOD = answer("Hi Client 1! Let me check Saturday for you and get back to you today.");
-const BAD = answer("Hi Client 1! There's no limit on people, bring everyone."); // unbacked policy
+const GOOD = answer("Let me check Saturday for you and get back to you today.");
+const BAD = answer("There's no limit on people, bring everyone."); // unbacked policy
 
 const run = (llm: Llm, log: (l: string) => void) => classify(prepared, profile, { llm, log });
 

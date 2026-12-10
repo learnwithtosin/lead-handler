@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { checkDraft } from "./guard.js";
 import { CallBudget, createLlm, describeFailure, Llm, logLine, stderrLogger, type Logger } from "./llm.js";
 import { scrub, unscrub, type ScrubResult } from "./scrub.js";
-import { describeTiming, localToday, takeTodayFlag, timing } from "./timing.js";
+import { describeTiming, localToday, replyContext, takeTodayFlag, timing } from "./timing.js";
 
 export const BUCKETS = ["hot", "warm", "lukewarm", "cold", "not_interested"] as const;
 export const OBJECTIONS = ["price", "timing", "trust", "none"] as const;
@@ -50,7 +50,7 @@ export interface Classification {
 /** Profile lines the prompt needs, e.g. "- **Price range:** ₦60,000 to ₦450,000" -> {price_range}. */
 const PROFILE_FIELDS = { business_name: "Business name", offer: "Offer", price_range: "Price range", tone: "Tone" } as const;
 
-export const DEFAULT_PROMPT = "prompts/classify-v6b.md";
+export const DEFAULT_PROMPT = "prompts/classify-v6c.md";
 
 /** The model's reply wasn't valid JSON in the expected shape. */
 export class InvalidOutputError extends Error {}
@@ -231,7 +231,7 @@ export async function classify(prepared: Prepared, profile: string, options: Cla
       return handoff(err);
     }
     const budget = llm.newBudget();
-    const sources = { profile, conversation: prepared.scrubbed.text };
+    const sources = { profile, conversation: prepared.scrubbed.text, reply: replyContext(prepared.scrubbed.text) };
 
     let result: Classification;
     try {
